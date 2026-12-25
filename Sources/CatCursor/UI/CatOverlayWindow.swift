@@ -139,12 +139,14 @@ private final class PointerDotView: NSView {
 /// Transparent, click-through floating NSPanel that tracks the cat across all Spaces and displays.
 @MainActor
 public final class CatOverlayWindow {
+    public static let basePixelsPerUnit: Double = 46.0
+
     private let panel: NSPanel
     private let canvasView: CatOverlayCanvasView
-    private var panelSize: CGFloat = 210
+    private var panelSize: CGFloat = 260
 
     public init() {
-        let frame = NSRect(x: 0, y: 0, width: 210, height: 210)
+        let frame = NSRect(x: 0, y: 0, width: 260, height: 260)
         panel = NSPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -183,7 +185,7 @@ public final class CatOverlayWindow {
         snapshot: CatFrameSnapshot,
         settings: AppSettings
     ) {
-        let desiredSize = ceil(CGFloat(200.0 * max(0.75, settings.sizeScale)))
+        let desiredSize = ceil(CGFloat(260.0 * max(0.75, settings.sizeScale)))
         if abs(desiredSize - panelSize) > 1.0 {
             panelSize = desiredSize
             panel.setContentSize(NSSize(width: desiredSize, height: desiredSize))
@@ -220,7 +222,7 @@ private final class CatOverlayCanvasView: NSView {
         ctx.clear(bounds)
 
         guard let snapshot else { return }
-        let ppu = 34.0 * sizeScale
+        let ppu = CatOverlayWindow.basePixelsPerUnit * sizeScale
         CatRenderer.draw(
             in: ctx,
             rect: bounds,

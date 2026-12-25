@@ -107,7 +107,10 @@ private struct MechanismInspectorRootView: View {
     }
 
     private var currentProgress: Double {
-        Double(currentFrameIndex) / Double(max(1, selectedClip.frameCount - 1))
+        if selectedClip.loops {
+            return Double(currentFrameIndex) / Double(max(1, selectedClip.frameCount))
+        }
+        return Double(currentFrameIndex) / Double(max(1, selectedClip.frameCount - 1))
     }
 
     var body: some View {
@@ -147,7 +150,7 @@ private struct MechanismInspectorRootView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
-                CatMiniPreview(coat: settings.coat, clip: .sit, progress: 0.1, yaw: 0.2, ppuRatio: 0.45)
+                CatMiniPreview(coat: settings.coat, clip: .sit, progress: 0.0, yaw: -.pi / 4.0, ppuRatio: 0.50)
                     .frame(width: 30, height: 30)
                 Text("Cat cursor")
                     .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -210,7 +213,7 @@ private struct MechanismInspectorRootView: View {
                 clip: selectedClip,
                 progress: currentProgress,
                 yaw: activeYaw,
-                ppuRatio: 0.42,
+                ppuRatio: 0.40,
                 showBones: showBonesLocal,
                 showPlatform: true,
                 activeDirection: customYaw == nil ? directionIndex : nil
@@ -459,7 +462,7 @@ private struct MechanismInspectorRootView: View {
                                                 coat: settings.coat,
                                                 clip: clip,
                                                 progress: p,
-                                                yaw: -.pi / 5,
+                                                yaw: -.pi / 4.0,
                                                 ppuRatio: 0.42
                                             )
                                             .frame(maxWidth: .infinity)

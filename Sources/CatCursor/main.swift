@@ -20,6 +20,14 @@ private func handleUtilityFlagsIfPresent() -> Bool {
         exportVisualQASheet(to: args[idx + 1])
         return true
     }
+    if args.contains("--verify-audio") {
+        let engine = SoundEngine()
+        let loaded = engine.loadedAssetCount
+        let expected = SoundEngine.SoundID.allCases.count
+        print("Loaded \(loaded)/\(expected) cat audio assets")
+        if loaded != expected { exit(1) }
+        return true
+    }
     return false
 }
 
@@ -63,13 +71,13 @@ private func exportAppIconPNG(to path: String, size: Int) {
     ctx.addPath(cardPath)
     ctx.strokePath()
 
-    let pose = CatAnimations.evaluate(clip: .sit, progress: 0.1)
+    let pose = CatAnimations.evaluate(clip: .sit, progress: 0.1, yaw: -.pi / 4.0)
     CatRenderer.draw(
         in: ctx,
-        rect: CGRect(x: 0, y: -s * 0.03, width: s, height: s),
+        rect: CGRect(x: -s * 0.045, y: -s * 0.015, width: s, height: s),
         pose: pose,
-        yaw: 0.20,
-        pixelsPerUnit: Double(s) * 0.37,
+        yaw: -.pi / 4.0,
+        pixelsPerUnit: Double(s) * 0.39,
         options: CatRenderer.RenderOptions(
             coat: .black,
             showBones: false,
@@ -113,31 +121,31 @@ private func exportVisualQASheet(to path: String) {
 
     let perchYaw = CatStateMachine.canonicalRestYaw
     let samples: [(source: QAPoseSource, yaw: Double, coat: CatCoat, bones: Bool, platform: Bool, showDot: Bool)] = [
-        // Row 1: Sit -> Drowsy flat-lidded Sit -> Lie Down (drowsy loaf) -> Deep Sleep 1.55:1 loaf!
+        // Row 1: Idle, Walk (with platform), Run (with platform), Sit
+        (.clip(.idle, 0.15), perchYaw, .black, false, false, true),
+        (.clip(.walk, 0.25), perchYaw, .black, false, true, false),
+        (.clip(.run, 0.45), perchYaw, .black, false, true, false),
         (.clip(.sit, 0.15), perchYaw, .black, false, false, true),
-        (.drowsySit, perchYaw, .black, false, false, true),
-        (.clip(.lieDown, 0.78), perchYaw, .black, false, false, true),
+        // Row 2: Loading, Sleep, Wake stretch, Meow!
+        (.clip(.loading, 0.25), perchYaw, .black, false, false, false),
         (.clip(.sleep, 0.35), perchYaw, .black, false, false, true),
-        // Row 2: Gentle Wake-Up sequence (open eyes in loaf -> blissful closed-eyes stretch) + Fascinated Head-Track L & R!
-        (.clip(.wakeUp, 0.14), perchYaw, .black, false, false, true),
-        (.clip(.wakeUp, 0.60), perchYaw, .black, false, false, true),
-        (.headTrack(-0.85), -0.15, .black, false, false, false),
-        (.headTrack(0.85), -0.15, .black, false, false, false),
-        // Row 3: Snappy Paw Clicks (Left windup, Left slap + white-halo sparks, Right windup, Right slap!)
-        (.clip(.leftPaw, 0.22), perchYaw, .black, false, false, true),
-        (.clip(.leftPaw, 0.44), perchYaw, .black, false, false, true),
-        (.clip(.rightPaw, 0.22), perchYaw, .black, false, false, true),
-        (.clip(.rightPaw, 0.44), perchYaw, .black, false, false, true),
-        // Row 4: Both Paws airborne Y-hop -> Double Slam + Walk & Airborne Run!
-        (.clip(.bothPaws, 0.24), perchYaw, .black, false, false, true),
-        (.clip(.bothPaws, 0.46), perchYaw, .black, false, false, true),
-        (.clip(.walk, 0.25), -1.25, .black, false, true, false),
-        (.clip(.run, 0.50), -1.25, .black, false, true, false),
-        // Row 5: 3D Roll + Orange Tabby Sleep, Left Slap, Drag!
-        (.rollStage(angle: .pi * 0.65, curl: 1.0, landing: 0), -1.15, .black, false, false, false),
+        (.clip(.wakeUp, 0.55), perchYaw, .black, false, false, false),
+        (.clip(.meow, 0.40), perchYaw, .black, false, false, false),
+        // Row 3: Left paw windup & hit, Both paws hit, Purr & turn
+        (.clip(.leftPaw, 0.24), perchYaw, .black, false, false, true),
+        (.clip(.leftPaw, 0.42), perchYaw, .black, false, false, true),
+        (.clip(.bothPaws, 0.42), perchYaw, .black, false, false, true),
+        (.clip(.purrAndTurn, 0.35), perchYaw, .black, false, false, false),
+        // Row 4: Spin & fall (stars + dizzy eyes), Roll, Stretch, Show bones!
+        (.clip(.spinAndFall, 0.72), perchYaw, .black, false, false, false),
+        (.clip(.roll, 0.86), perchYaw, .black, false, false, false),
+        (.clip(.stretch, 0.20), perchYaw, .black, false, false, true),
+        (.clip(.walk, 0.25), perchYaw, .black, true, true, false),
+        // Row 5: Orange Tabby showcase (Idle, Meow, Sleep, Drag)
+        (.clip(.idle, 0.15), perchYaw, .orange, false, false, true),
+        (.clip(.meow, 0.40), perchYaw, .orange, false, false, false),
         (.clip(.sleep, 0.35), perchYaw, .orange, false, false, true),
-        (.clip(.leftPaw, 0.44), perchYaw, .orange, false, false, true),
-        (.clip(.drag, 0.25), -1.25, .orange, false, false, true)
+        (.clip(.drag, 0.25), perchYaw, .orange, false, false, true)
     ]
 
     for (idx, s) in samples.enumerated() {
@@ -149,23 +157,23 @@ private func exportVisualQASheet(to path: String) {
         ctx.addPath(CGPath(roundedRect: card, cornerWidth: 20, cornerHeight: 20, transform: nil))
         ctx.fillPath()
 
-        let ppu = 64.0
+        let ppu = 68.0
         var pose: CatPose
         let anchorClip: CatClip
         switch s.source {
         case .clip(let c, let p):
-            pose = CatAnimations.evaluate(clip: c, progress: p)
+            pose = CatAnimations.evaluate(clip: c, progress: p, yaw: s.yaw)
             anchorClip = c
         case .drowsySit:
-            pose = CatAnimations.evaluate(clip: .sit, progress: 0.15)
-            pose.expression = .sleepy
-            pose.headPitch += 0.06
+            pose = CatAnimations.evaluate(clip: .sit, progress: 0.15, yaw: s.yaw)
+            pose.eyes.open = 0.42
+            pose.head.pitch += 4.0 * CatPose.deg
             anchorClip = .sit
         case .headTrack(let hYaw):
-            pose = CatAnimations.evaluate(clip: .idle, progress: 0.2)
-            pose.headYaw = hYaw
-            pose.headRoll = -hYaw * 0.14
-            pose.chest.y -= 0.032
+            pose = CatAnimations.evaluate(clip: .idle, progress: 0.2, yaw: s.yaw)
+            pose.head.yaw = hYaw
+            pose.head.roll = -hYaw * 0.14
+            pose.chest.y -= 2.2
             anchorClip = .idle
         case .rollStage(let angle, let curl, let landing):
             pose = CatAnimations.evaluateRoll(angle: angle, curl: curl, landingBounce: landing)

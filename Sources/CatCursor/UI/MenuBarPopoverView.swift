@@ -27,9 +27,9 @@ public struct CatMiniPreview: NSViewRepresentable {
     public init(
         coat: CatCoat,
         clip: CatClip = .sit,
-        progress: Double = 0.1,
-        yaw: Double = 0.22,
-        ppuRatio: Double = 0.43,
+        progress: Double = 0.0,
+        yaw: Double = -.pi / 4.0,
+        ppuRatio: Double = 0.48,
         showBones: Bool = false,
         showPlatform: Bool = false,
         activeDirection: Int? = nil
@@ -64,9 +64,9 @@ public struct CatMiniPreview: NSViewRepresentable {
 public final class CatStaticCanvasView: NSView {
     public var coat: CatCoat = .black
     public var clip: CatClip = .sit
-    public var progress: Double = 0.1
-    public var yaw: Double = 0.22
-    public var ppuRatio: Double = 0.43
+    public var progress: Double = 0.0
+    public var yaw: Double = -.pi / 4.0
+    public var ppuRatio: Double = 0.48
     public var showBones: Bool = false
     public var showPlatform: Bool = false
     public var activeDirection: Int?
@@ -76,7 +76,7 @@ public final class CatStaticCanvasView: NSView {
     public override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
-        let pose = CatAnimations.evaluate(clip: clip, progress: progress)
+        let pose = CatAnimations.evaluate(clip: clip, progress: progress, yaw: yaw)
         let side = Double(min(bounds.width, bounds.height))
         CatRenderer.draw(
             in: ctx,
@@ -132,7 +132,7 @@ public struct MenuBarPopoverView: View {
 
     private var headerSection: some View {
         HStack(spacing: 10) {
-            CatMiniPreview(coat: settings.coat, clip: settings.isEnabled ? .idle : .sleep, progress: 0.15, yaw: 0.25, ppuRatio: 0.45)
+            CatMiniPreview(coat: settings.coat, clip: settings.isEnabled ? .idle : .sleep, progress: 0.15, yaw: -.pi / 4.0, ppuRatio: 0.50)
                 .frame(width: 38, height: 38)
                 .background(CatTheme.paper, in: Circle())
                 .overlay(Circle().stroke(CatTheme.line, lineWidth: 1))
@@ -193,7 +193,7 @@ public struct MenuBarPopoverView: View {
                         settings.coat = coat
                     } label: {
                         VStack(spacing: 4) {
-                            CatMiniPreview(coat: coat, clip: .sit, progress: 0.1, yaw: 0.25, ppuRatio: 0.44)
+                            CatMiniPreview(coat: coat, clip: .sit, progress: 0.0, yaw: -.pi / 4.0, ppuRatio: 0.50)
                                 .frame(width: 44, height: 44)
                                 .background(selected ? CatTheme.paper : CatTheme.ground.opacity(0.75), in: Circle())
                                 .overlay(

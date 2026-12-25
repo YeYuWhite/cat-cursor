@@ -122,6 +122,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncSettingsToSubsystems() {
+        soundEngine.coat = settings.coat
         soundEngine.enabled = settings.soundEnabled
         soundEngine.masterVolume = Float(settings.soundVolume)
         stateMachine.config = CatBehaviorConfig(
@@ -134,6 +135,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if settings.isEnabled {
             overlayWindow.show()
         } else {
+            soundEngine.syncState(clip: .idle, coat: settings.coat, dt: 1.0 / 60.0, active: false)
             overlayWindow.hide()
             pointerDotWindow.hide()
         }
@@ -202,7 +204,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard settings.isEnabled else { return }
 
         let pointer = NSEvent.mouseLocation
-        let ppu = 34.0 * settings.sizeScale
+        let ppu = CatOverlayWindow.basePixelsPerUnit * settings.sizeScale
 
         // Safety fallback: if a global leftMouseUp occurred over a secure window, exit drag cleanly
         if stateMachine.isDragging && (NSEvent.pressedMouseButtons & 1) == 0 {
@@ -216,8 +218,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         let snapshot = stateMachine.tick(dt: dt)
+        soundEngine.syncState(
+            clip: snapshot.clip,
+            coat: settings.coat,
+            dt: dt,
+            active: settings.isEnabled
+        )
         for cue in snapshot.soundCues {
-            soundEngine.play(cue)
+            // Loops & state-edge audio (`purr`, `roll`, `fall`, `sleep`, `rub`, `drop`) are driven by `syncState`.
+            switch cue {
+            case .meow, .pawTap, .wakeStretch:
+                soundEngine.play(cue)
+            case .purr, .spinDizzy, .rollWhoosh:
+                break
+            }
         }
 
         overlayWindow.update(

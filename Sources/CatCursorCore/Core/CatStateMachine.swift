@@ -76,9 +76,9 @@ public final class CatStateMachine: @unchecked Sendable {
         case uncurling
     }
 
-    /// Canonical resting facing angle (radians): sits cleanly upper-right of the dot facing down-left 3/4
-    /// toward both the dot and the viewer (`catcursor.space` canonical perch).
-    public static let canonicalRestYaw: Double = -0.52
+    /// Canonical resting facing angle (radians): matches `cat-cursor-xi.vercel.app` (`DA = -π/4`),
+    /// perched upper-right of the dot facing down-left 3/4 toward both the dot and the viewer.
+    public static let canonicalRestYaw: Double = -.pi / 4.0
 
     /// Cat render-box center in macOS screen coordinates.
     public private(set) var position: CGPoint
@@ -823,43 +823,43 @@ public final class CatStateMachine: @unchecked Sendable {
             )
         } else {
             progress = clipTime / max(0.01, currentClip.duration)
-            rawPose = CatAnimations.evaluate(clip: currentClip, progress: progress, ambientTime: clock)
+            rawPose = CatAnimations.evaluate(clip: currentClip, progress: progress, yaw: yaw, ambientTime: clock)
         }
 
-        // Layer 1: Drowsy flat-lidded Sit expression right before lying down (`sheet_B` col 10!)
+        // Layer 1: Drowsy half-lidded Sit expression right before lying down
         if currentClip == .sit && isDrowsySitting {
-            rawPose.expression = .sleepy
-            rawPose.headPitch += 0.06
+            rawPose.eyes.open = min(rawPose.eyes.open, 0.42)
+            rawPose.head.pitch += 4.0 * CatPose.deg
         }
 
-        // Layer 2: Sit -> Stand-up spring anticipation (`d2_sit4px`, `d2_sit_start`)
+        // Layer 2: Sit -> Stand-up spring anticipation
         if standUpAnticTimer > 0 && (currentClip == .idle || currentClip == .walk) {
             let w = sin((standUpAnticTimer / 0.16) * .pi)
             let antic = CatAnimations.evaluateSitStandUpAnticipation(weight: w)
             rawPose = CatAnimations.blend(rawPose, antic, weight: w * 0.78)
         }
 
-        // Layer 3: Fascinated laser head-tracking (`sheet_G` row 1: planted alert stance + lively swiveling head!)
+        // Layer 3: Fascinated laser head-tracking (planted alert stance + lively swiveling head & gaze)
         if abs(fascinatedHeadYaw) > 0.01 || isFascinatedTracking {
             let trackBlend = isFascinatedTracking ? 1.0 : min(1.0, abs(fascinatedHeadYaw) * 2.5)
-            rawPose.headYaw += fascinatedHeadYaw
-            rawPose.headRoll += fascinatedHeadRoll
+            rawPose.head.yaw += fascinatedHeadYaw
+            rawPose.head.roll += fascinatedHeadRoll
+            rawPose.eyes.lookX = min(1.0, max(-1.0, rawPose.eyes.lookX + fascinatedHeadYaw * 1.1))
             if isFascinatedTracking {
-                // Subtle predatory alert dip & intrigued swishing tail
-                rawPose.chest.y -= 0.032 * trackBlend
-                rawPose.head.y -= 0.024 * trackBlend
-                rawPose.headPitch += 0.055 * trackBlend
-                rawPose.expression = .neutral
-                rawPose.blinkAmount = 0
-                rawPose.tail = CatPose.defaultTail(sway: sin(clock * 6.5) * 0.22, lift: 0.12)
+                rawPose.chest.y -= 2.2 * trackBlend
+                rawPose.head.y -= 1.8 * trackBlend
+                rawPose.head.pitch += 3.5 * CatPose.deg * trackBlend
+                rawPose.eyes.open = 1.0
+                rawPose.tail.side += 18.0 * CatPose.deg * sin(clock * 6.5) * trackBlend
+                rawPose.tail.curlSide += 28.0 * CatPose.deg * sin(clock * 6.5 - 0.8) * trackBlend
             }
         }
 
-        // Layer 4: Subtle banking lean into turns when sprinting!
-        let targetBank = (currentClip == .run) ? min(0.24, max(-0.24, -instantYawRate * 0.032)) : 0.0
+        // Layer 4: Subtle banking lean into turns when sprinting
+        let targetBank = (currentClip == .run) ? min(0.20, max(-0.20, -instantYawRate * 0.028)) : 0.0
         runBankRoll += (targetBank - runBankRoll) * (1.0 - exp(-12.0 * dt))
         if abs(runBankRoll) > 0.002 {
-            rawPose.bodyRoll += runBankRoll
+            rawPose.root.roll += runBankRoll
         }
 
         if blendProgress < 1.0 {

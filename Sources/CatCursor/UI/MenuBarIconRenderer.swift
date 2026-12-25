@@ -61,12 +61,12 @@ public enum MenuBarIconRenderer {
     public static func makeStickerLogoImage(size: CGFloat, coat: CatCoat = .black) -> NSImage {
         let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let pose = CatAnimations.evaluate(clip: .sit, progress: 0.08)
+            let pose = CatAnimations.evaluate(clip: .sit, progress: 0.08, yaw: -.pi / 4.0)
             CatRenderer.draw(
                 in: ctx,
                 rect: rect,
                 pose: pose,
-                yaw: 0.18,
+                yaw: -.pi / 4.0,
                 pixelsPerUnit: Double(size) * 0.44,
                 options: CatRenderer.RenderOptions(
                     coat: coat,

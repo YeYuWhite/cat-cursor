@@ -24,7 +24,10 @@ let package = Package(
         .executableTarget(
             name: "CatCursor",
             dependencies: ["CatCursorCore"],
-            path: "Sources/CatCursor"
+            path: "Sources/CatCursor",
+            resources: [
+                .copy("Resources/Sounds")
+            ]
         ),
         .testTarget(
             name: "CatCursorTests",

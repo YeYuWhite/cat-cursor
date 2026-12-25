@@ -1,70 +1,385 @@
 import Foundation
 import AVFoundation
+import QuartzCore
 import CatCursorCore
 
-/// Procedural AVAudioEngine synthesizer for feline meows, purrs, paw taps, rolls, and chimes.
-/// Zero external audio dependencies; generates expressive formant-filtered buffers on the fly.
+/// Audio engine playing the original cat-cursor-xi.vercel.app MP3 recordings via `AVAudioEngine`,
+/// matching the site's exact coat pitch scaling, non-repeating meow/mew selection, loop boundaries,
+/// state transition cues (`rub`/`drop`/`fall`), and smooth fade-in / fade-out envelopes.
 @MainActor
 public final class SoundEngine {
-    public var enabled: Bool = true
+    public enum SoundID: String, CaseIterable, Sendable {
+        case meow1, meow2, meow3, meow4
+        case mew1, mew2
+        case pat, pats
+        case rub, drop, fall
+        case roll, purr, sleep
+
+        /// Exact loop `(startSec, durationSec)` from `JV.loops` in `cat-cursor-xi.vercel.app`.
+        var loopWindow: (start: Double, duration: Double)? {
+            switch self {
+            case .roll: return (0.1, 0.46)
+            case .purr: return (0.1, 8.03263)
+            case .sleep: return (0.1, 5.37363)
+            default: return nil
+            }
+        }
+    }
+
+    private final class OneShotVoice {
+        let player = AVAudioPlayerNode()
+        let varispeed = AVAudioUnitVarispeed()
+    }
+
+    private final class LoopChannel {
+        let sound: SoundID
+        let player = AVAudioPlayerNode()
+        let varispeed = AVAudioUnitVarispeed()
+        var isPlaying = false
+        var currentGain: Float = 0
+        var targetGain: Float = 0
+        var fadeDuration: Double = 0.2
+
+        init(sound: SoundID) {
+            self.sound = sound
+        }
+    }
+
+    public var enabled: Bool = true {
+        didSet {
+            if !enabled {
+                fadeOutAllLoops(immediate: true)
+                stopFallVoice()
+            }
+        }
+    }
+
     public var masterVolume: Float = 0.65 {
         didSet {
             engine.mainMixerNode.outputVolume = min(max(masterVolume, 0), 1)
         }
     }
 
+    public var coat: CatCoat = .black
+
     private let engine = AVAudioEngine()
-    private var players: [AVAudioPlayerNode] = []
-    private var nextPlayerIndex = 0
     private let sampleRate: Double = 44_100
-    private lazy var format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+    private lazy var pcmFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
     private var isEngineStarted = false
 
+    private var buffers: [SoundID: AVAudioPCMBuffer] = [:]
+    private var loopBuffers: [SoundID: AVAudioPCMBuffer] = [:]
+
+    private var oneShotVoices: [OneShotVoice] = []
+    private var nextVoiceIndex = 0
+    private let fallVoice = OneShotVoice()
+    private var loopChannels: [SoundID: LoopChannel] = [:]
+
+    // Original site playback state (`mV` in `ui.js`)
+    private var lastGroupPlayTime: [String: CFTimeInterval] = [:]
+    private var meowCursor: Int = 0
+    private var lastSyncedClip: CatClip?
+    private var sleepEnteredAt: CFTimeInterval = -1e9
+    private var purrPreviewStopWork: DispatchWorkItem?
+
     public init() {
-        let playerCount = 5
-        for _ in 0..<playerCount {
-            let node = AVAudioPlayerNode()
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            players.append(node)
+        for _ in 0..<6 {
+            let voice = OneShotVoice()
+            attachVoice(voice)
+            oneShotVoices.append(voice)
         }
+        attachVoice(fallVoice)
+
+        for loopID in [SoundID.purr, .roll, .sleep] {
+            let ch = LoopChannel(sound: loopID)
+            engine.attach(ch.player)
+            engine.attach(ch.varispeed)
+            engine.connect(ch.player, to: ch.varispeed, format: pcmFormat)
+            engine.connect(ch.varispeed, to: engine.mainMixerNode, format: pcmFormat)
+            ch.player.volume = 0
+            loopChannels[loopID] = ch
+        }
+
         engine.mainMixerNode.outputVolume = masterVolume
+        loadAllAssets()
     }
 
+    /// Number of successfully decoded MP3 assets (14 when all bundled sounds are present).
+    public var loadedAssetCount: Int {
+        buffers.count
+    }
+
+    // MARK: - Public Playback API
+
+    /// Plays a discrete one-shot sound cue (clicks, meows, Inspector preview buttons).
     public func play(_ cue: CatSoundCue) {
         guard enabled, masterVolume > 0.01 else { return }
         ensureStarted()
         guard isEngineStarted else { return }
 
-        let buffer: AVAudioPCMBuffer
         switch cue {
         case .meow(let pitch):
-            buffer = synthesizeMeow(pitchScale: Double(pitch))
-        case .purr:
-            buffer = synthesizePurr()
+            // Matches `mV.meow(loud)`: loud -> cycle meow1..4 (gap 0.7s), soft -> mew1..2 (gap 0.35s)
+            playMeow(loud: pitch > 0.90)
+
         case .pawTap(let intensity):
-            buffer = synthesizePawTap(intensity: Double(intensity))
+            // Matches `mV.paw(side)`: both paws -> `pats`, single paw -> `pat` (vary 0.16)
+            let sound: SoundID = intensity >= 0.95 ? .pats : .pat
+            playOneShot(sound, rate: 1.0, vary: 0.16, gain: 1.0, group: sound.rawValue, gap: 0.04)
+
         case .spinDizzy:
-            buffer = synthesizeSpinDizzy()
+            playFall()
+
+        case .purr:
+            // One-shot preview (e.g. Mechanism Inspector button): 2.2s purr preview
+            triggerPurrPreview()
+
         case .rollWhoosh:
-            buffer = synthesizeRollWhoosh()
+            playOneShot(.roll, rate: 1.0, vary: 0.08, gain: 0.85, group: "rollOneShot", gap: 0.25)
+
         case .wakeStretch:
-            buffer = synthesizeWakeTrill()
+            let softPool: [SoundID] = [.mew1, .mew2]
+            let choice = softPool[Int.random(in: 0..<softPool.count)]
+            playOneShot(choice, rate: coatRate(), vary: 0.10, gain: 0.55, group: "wake", gap: 0.4)
+        }
+    }
+
+    /// Synchronizes continuous loops (`purr`, `roll`, `sleep`) and state-edge transitions (`rub`, `drop`, `fall`)
+    /// on every animation frame, mirroring `mV.change(state, prev)` and `mV.frame(state)` from `cat-cursor-xi.vercel.app`.
+    public func syncState(clip: CatClip, coat newCoat: CatCoat, dt: Double, active: Bool) {
+        self.coat = newCoat
+
+        guard active, enabled, masterVolume > 0.01 else {
+            if lastSyncedClip != nil {
+                lastSyncedClip = nil
+            }
+            fadeOutAllLoops(immediate: !enabled)
+            stopFallVoice()
+            advanceLoopFades(dt: dt)
+            return
         }
 
-        let player = players[nextPlayerIndex]
-        nextPlayerIndex = (nextPlayerIndex + 1) % players.count
-        player.stop()
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-        player.play()
+        let now = CACurrentMediaTime()
+
+        // 1. State transition triggers (`mV.change(O, oA)`)
+        if clip != lastSyncedClip {
+            let prev = lastSyncedClip
+            lastSyncedClip = clip
+
+            let isGrabNow = (clip == .stretch || clip == .drag)
+            let wasGrabPrev = (prev == .stretch || prev == .drag)
+            if isGrabNow && !wasGrabPrev {
+                playOneShot(.rub, rate: 1.0, vary: 0.10, gain: 1.0, group: "rub", gap: 0.06)
+            } else if wasGrabPrev && !isGrabNow && clip != .spinAndFall {
+                playOneShot(.drop, rate: 1.0, vary: 0.10, gain: 1.0, group: "drop", gap: 0.06)
+            }
+
+            if clip == .spinAndFall {
+                playFall()
+            } else if prev == .spinAndFall {
+                stopFallVoice()
+            }
+
+            if clip == .sleep {
+                sleepEnteredAt = now
+            }
+        }
+
+        // 2. Continuous loop states (`mV.frame(O)`)
+        let rate = coatRate()
+        setLoop(.purr, active: clip == .purrAndTurn, rate: rate, fadeIn: 0.35, fadeOut: 0.60)
+        setLoop(.roll, active: clip == .roll, rate: 1.0, fadeIn: 0.08, fadeOut: 0.12)
+        setLoop(.sleep, active: clip == .sleep && (now - sleepEnteredAt) < 14.0, rate: rate, fadeIn: 1.20, fadeOut: 1.60)
+
+        advanceLoopFades(dt: dt)
     }
 
     public func stopAll() {
-        for p in players { p.stop() }
+        purrPreviewStopWork?.cancel()
+        purrPreviewStopWork = nil
+        lastSyncedClip = nil
+        for v in oneShotVoices { v.player.stop() }
+        fallVoice.player.stop()
+        for ch in loopChannels.values {
+            ch.player.stop()
+            ch.isPlaying = false
+            ch.currentGain = 0
+            ch.targetGain = 0
+            ch.player.volume = 0
+        }
         if isEngineStarted {
             engine.stop()
             isEngineStarted = false
         }
+    }
+
+    // MARK: - Internal Playback Logic
+
+    private func coatRate() -> Float {
+        switch coat {
+        case .black: return 1.06
+        case .orange: return 0.88
+        case .tuxedo: return 1.04
+        case .white: return 1.08
+        case .gray: return 0.96
+        }
+    }
+
+    private func playMeow(loud: Bool) {
+        let loudPool: [SoundID] = [.meow1, .meow2, .meow3, .meow4]
+        let softPool: [SoundID] = [.mew1, .mew2]
+        let chosen: SoundID
+        if loud {
+            // Exact non-repeating advance: `p = (p + 1 + floor(random * 2)) % len`
+            meowCursor = (meowCursor + 1 + Int.random(in: 0...1)) % loudPool.count
+            chosen = loudPool[meowCursor]
+        } else {
+            chosen = softPool[Int.random(in: 0..<softPool.count)]
+        }
+        playOneShot(
+            chosen,
+            rate: coatRate(),
+            vary: 0.10,
+            gain: 1.0,
+            group: "meow",
+            gap: loud ? 0.70 : 0.35
+        )
+    }
+
+    private func playFall() {
+        guard enabled, masterVolume > 0.01 else { return }
+        ensureStarted()
+        guard isEngineStarted, let buf = buffers[.fall] else { return }
+        let now = CACurrentMediaTime()
+        if let prev = lastGroupPlayTime["fall"], now - prev < 0.15 { return }
+        lastGroupPlayTime["fall"] = now
+
+        fallVoice.player.stop()
+        fallVoice.varispeed.rate = 1.0
+        fallVoice.player.volume = 1.0
+        fallVoice.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+        fallVoice.player.play()
+    }
+
+    private func stopFallVoice() {
+        if fallVoice.player.isPlaying {
+            fallVoice.player.stop()
+        }
+    }
+
+    private func triggerPurrPreview() {
+        guard let buf = loopBuffers[.purr] ?? buffers[.purr] else { return }
+        purrPreviewStopWork?.cancel()
+        let voice = oneShotVoices[nextVoiceIndex]
+        nextVoiceIndex = (nextVoiceIndex + 1) % oneShotVoices.count
+        voice.player.stop()
+        voice.varispeed.rate = coatRate()
+        voice.player.volume = 0.9
+        voice.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+        voice.player.play()
+
+        let work = DispatchWorkItem { [weak voice] in
+            voice?.player.stop()
+        }
+        purrPreviewStopWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    private func playOneShot(
+        _ id: SoundID,
+        rate: Float,
+        vary: Float,
+        gain: Float,
+        group: String,
+        gap: Double
+    ) {
+        guard enabled, masterVolume > 0.01 else { return }
+        ensureStarted()
+        guard isEngineStarted, let buf = buffers[id] else { return }
+
+        let now = CACurrentMediaTime()
+        if let prev = lastGroupPlayTime[group], now - prev < gap {
+            return
+        }
+        lastGroupPlayTime[group] = now
+
+        let jitter = 1.0 + (Float.random(in: 0...1) - 0.5) * vary
+        let voice = oneShotVoices[nextVoiceIndex]
+        nextVoiceIndex = (nextVoiceIndex + 1) % oneShotVoices.count
+        voice.player.stop()
+        voice.varispeed.rate = max(0.5, min(2.0, rate * jitter))
+        voice.player.volume = gain
+        voice.player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+        voice.player.play()
+    }
+
+    private func setLoop(_ id: SoundID, active: Bool, rate: Float, fadeIn: Double, fadeOut: Double) {
+        guard let ch = loopChannels[id] else { return }
+        if active {
+            if !ch.isPlaying {
+                ensureStarted()
+                guard isEngineStarted, let buf = loopBuffers[id] ?? buffers[id] else { return }
+                ch.player.stop()
+                ch.varispeed.rate = rate
+                ch.currentGain = 0.001
+                ch.player.volume = ch.currentGain
+                ch.player.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+                ch.player.play()
+                ch.isPlaying = true
+            } else if abs(ch.varispeed.rate - rate) > 0.005 {
+                ch.varispeed.rate = rate
+            }
+            ch.targetGain = 1.0
+            ch.fadeDuration = max(0.02, fadeIn)
+        } else if ch.isPlaying {
+            ch.targetGain = 0.0
+            ch.fadeDuration = max(0.02, fadeOut)
+        }
+    }
+
+    private func fadeOutAllLoops(immediate: Bool) {
+        for ch in loopChannels.values where ch.isPlaying {
+            if immediate {
+                ch.player.stop()
+                ch.isPlaying = false
+                ch.currentGain = 0
+                ch.targetGain = 0
+                ch.player.volume = 0
+            } else {
+                ch.targetGain = 0
+                ch.fadeDuration = 0.15
+            }
+        }
+    }
+
+    private func advanceLoopFades(dt rawDt: Double) {
+        let dt = min(max(rawDt, 1.0 / 240.0), 0.1)
+        for ch in loopChannels.values where ch.isPlaying {
+            if ch.targetGain > ch.currentGain {
+                let step = Float(dt / max(0.02, ch.fadeDuration))
+                ch.currentGain = min(ch.targetGain, ch.currentGain + step)
+                ch.player.volume = ch.currentGain
+            } else if ch.targetGain < ch.currentGain {
+                // Smooth exponential tail matching WebAudio `setTargetAtTime(0, now, out / 3)`
+                let tau = max(0.015, ch.fadeDuration / 3.0)
+                ch.currentGain *= Float(exp(-dt / tau))
+                if ch.currentGain < 0.003 {
+                    ch.currentGain = 0
+                    ch.player.volume = 0
+                    ch.player.stop()
+                    ch.isPlaying = false
+                } else {
+                    ch.player.volume = ch.currentGain
+                }
+            }
+        }
+    }
+
+    private func attachVoice(_ voice: OneShotVoice) {
+        engine.attach(voice.player)
+        engine.attach(voice.varispeed)
+        engine.connect(voice.player, to: voice.varispeed, format: pcmFormat)
+        engine.connect(voice.varispeed, to: engine.mainMixerNode, format: pcmFormat)
     }
 
     private func ensureStarted() {
@@ -80,183 +395,104 @@ public final class SoundEngine {
         }
     }
 
-    // MARK: - Formant & Procedural Synthesis
+    // MARK: - Asset Loading & Loop Slicing
 
-    private func makeBuffer(duration: Double, render: (UnsafeMutablePointer<Float>, Int) -> Void) -> AVAudioPCMBuffer {
-        let frameCount = max(1, Int(duration * sampleRate))
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount))!
-        buffer.frameLength = AVAudioFrameCount(frameCount)
-        if let channel = buffer.floatChannelData?[0] {
-            render(channel, frameCount)
+    private func resolveSoundURL(for id: SoundID) -> URL? {
+        if let appBundleURL = Bundle.main.url(forResource: id.rawValue, withExtension: "mp3", subdirectory: "Sounds") {
+            return appBundleURL
         }
-        return buffer
+        if let swiftPMURL = Bundle.module.url(forResource: id.rawValue, withExtension: "mp3", subdirectory: "Sounds") {
+            return swiftPMURL
+        }
+        return nil
     }
 
-    /// Dual-formant sweeping feline "meow" vocalization.
-    private func synthesizeMeow(pitchScale: Double) -> AVAudioPCMBuffer {
-        let duration = 0.42
-        let pScale = min(max(pitchScale, 0.72), 1.38)
+    private func loadAllAssets() {
+        for id in SoundID.allCases {
+            guard let url = resolveSoundURL(for: id),
+                  let decoded = decodeMP3(at: url) else {
+                continue
+            }
+            buffers[id] = decoded
+            if let win = id.loopWindow, let sliced = sliceBuffer(decoded, startSec: win.start, durationSec: win.duration) {
+                loopBuffers[id] = sliced
+            }
+        }
+    }
 
-        return makeBuffer(duration: duration) { out, count in
-            var phase = 0.0
-            // 2 second-order resonant bandpass filters (Formant 1 & Formant 2)
-            var y1a = 0.0, y2a = 0.0
-            var y1b = 0.0, y2b = 0.0
-            var lp = 0.0
+    private func decodeMP3(at url: URL) -> AVAudioPCMBuffer? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        let srcFormat = file.processingFormat
+        var chunks: [AVAudioPCMBuffer] = []
+        var totalFrames: AVAudioFrameCount = 0
+        let chunkSize: AVAudioFrameCount = 8192
 
-            for i in 0..<count {
-                let u = Double(i) / Double(count)
-
-                // Pitch contour: gentle rise ("me-") -> peak ("-a-") -> soft fall ("-ow")
-                let f0Base: Double
-                if u < 0.30 {
-                    let k = u / 0.30
-                    f0Base = 510.0 + 230.0 * sin(k * .pi * 0.5)
-                } else {
-                    let k = (u - 0.30) / 0.70
-                    f0Base = 740.0 - 290.0 * pow(k, 1.25)
+        while true {
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkSize) else { break }
+            do {
+                try file.read(into: chunk, frameCount: chunkSize)
+            } catch {
+                break
+            }
+            if chunk.frameLength == 0 { break }
+            chunks.append(chunk)
+            totalFrames += chunk.frameLength
+        }
+        guard totalFrames > 0,
+              let fullSrc = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: totalFrames) else {
+            return nil
+        }
+        fullSrc.frameLength = totalFrames
+        let chCount = Int(srcFormat.channelCount)
+        var writeOffset = 0
+        for chunk in chunks {
+            let count = Int(chunk.frameLength)
+            for ch in 0..<chCount {
+                if let srcPtr = chunk.floatChannelData?[ch], let dstPtr = fullSrc.floatChannelData?[ch] {
+                    dstPtr.advanced(by: writeOffset).update(from: srcPtr, count: count)
                 }
-                let vibrato = 1.0 + 0.015 * sin(u * .pi * 10.0)
-                let f0 = f0Base * pScale * vibrato
-
-                phase += f0 / sampleRate
-                if phase >= 1.0 { phase -= 1.0 }
-
-                // Warm glottal pulse (bandlimited-like soft saw + fundamental boost)
-                let saw = (2.0 * phase - 1.0)
-                let glottal = 0.55 * sin(phase * .pi * 2.0) + 0.35 * saw + 0.12 * sin(phase * .pi * 4.0)
-
-                // Vowel formant trajectory ("m" closed -> "e/a" open -> "o/w" rounded)
-                let f1 = (u < 0.45 ? (620.0 + (u / 0.45) * 440.0) : (1060.0 - ((u - 0.45) / 0.55) * 520.0)) * (0.9 + 0.1 * pScale)
-                let f2 = (u < 0.40 ? (1750.0 + (u / 0.40) * 680.0) : (2430.0 - ((u - 0.40) / 0.60) * 1150.0)) * (0.9 + 0.1 * pScale)
-
-                let r1 = exp(-.pi * 150.0 / sampleRate)
-                let c1 = 2.0 * r1 * cos(2.0 * .pi * f1 / sampleRate)
-                let out1 = (1.0 - r1) * glottal + c1 * y1a - (r1 * r1) * y2a
-                y2a = y1a; y1a = out1
-
-                let r2 = exp(-.pi * 220.0 / sampleRate)
-                let c2 = 2.0 * r2 * cos(2.0 * .pi * f2 / sampleRate)
-                let out2 = (1.0 - r2) * glottal + c2 * y1b - (r2 * r2) * y2b
-                y2b = y1b; y1b = out2
-
-                // Soft amplitude envelope
-                let attack = min(1.0, u / 0.08)
-                let release = u > 0.72 ? max(0.0, 1.0 - (u - 0.72) / 0.28) : 1.0
-                let env = pow(attack, 0.8) * pow(release, 1.4)
-
-                let raw = (out1 * 0.72 + out2 * 0.38) * env
-                lp += 0.35 * (raw - lp)
-                out[i] = Float(tanh(lp * 2.1) * 0.42)
             }
+            writeOffset += count
         }
+
+        if srcFormat.sampleRate == pcmFormat.sampleRate && srcFormat.channelCount == pcmFormat.channelCount {
+            return fullSrc
+        }
+
+        // Convert sample rate / channel layout into engine's 44.1kHz mono format
+        guard let converter = AVAudioConverter(from: srcFormat, to: pcmFormat) else { return nil }
+        let ratio = pcmFormat.sampleRate / srcFormat.sampleRate
+        let outCap = AVAudioFrameCount(ceil(Double(totalFrames) * ratio)) + 64
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: outCap) else { return nil }
+        var consumed = false
+        var convError: NSError?
+        converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return fullSrc
+        }
+        return convError == nil && outBuf.frameLength > 0 ? outBuf : nil
     }
 
-    /// Cozy 26 Hz feline purr rumble.
-    private func synthesizePurr() -> AVAudioPCMBuffer {
-        let duration = 1.05
-        return makeBuffer(duration: duration) { out, count in
-            var noiseLP = 0.0
-            var seed: UInt64 = 0xC47C0FFEE
-            for i in 0..<count {
-                let t = Double(i) / sampleRate
-                let u = Double(i) / Double(count)
-
-                let purrPulse = 0.55 + 0.45 * sin(2.0 * .pi * 26.5 * t)
-                let breathCycle = 0.65 + 0.35 * sin(2.0 * .pi * 1.45 * t)
-
-                // LCG soft noise for warm velvety purr grain
-                seed = seed &* 6364136223846793005 &+ 1
-                let white = (Double((seed >> 33) & 0xFFFF) / 32768.0) - 1.0
-                noiseLP += 0.035 * (white - noiseLP)
-
-                let bodyTone = sin(2.0 * .pi * 53.0 * t) * 0.45
-                    + sin(2.0 * .pi * 106.0 * t) * 0.28
-                    + sin(2.0 * .pi * 159.0 * t) * 0.14
-
-                let env = sin(min(1.0, u / 0.14) * .pi * 0.5) * sin(min(1.0, (1.0 - u) / 0.22) * .pi * 0.5)
-                let sample = (bodyTone + noiseLP * 0.75) * purrPulse * breathCycle * env
-                out[i] = Float(sample * 0.34)
-            }
+    private func sliceBuffer(_ src: AVAudioPCMBuffer, startSec: Double, durationSec: Double) -> AVAudioPCMBuffer? {
+        let sr = src.format.sampleRate
+        let total = Int(src.frameLength)
+        let startIdx = min(max(0, Int((startSec * sr).rounded())), max(0, total - 1))
+        let desiredEnd = Int(((startSec + durationSec) * sr).rounded())
+        let endIdx = min(total, max(startIdx + 1, desiredEnd))
+        let count = endIdx - startIdx
+        guard count > 0,
+              let out = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: AVAudioFrameCount(count)),
+              let srcPtr = src.floatChannelData?[0],
+              let dstPtr = out.floatChannelData?[0] else {
+            return nil
         }
-    }
-
-    /// Soft muted paw swat thump on click.
-    private func synthesizePawTap(intensity: Double) -> AVAudioPCMBuffer {
-        let duration = 0.065
-        let gain = min(max(intensity, 0.3), 1.0)
-        return makeBuffer(duration: duration) { out, count in
-            var seed: UInt64 = 0x51A7BEEF
-            var lp = 0.0
-            var phase = 0.0
-            for i in 0..<count {
-                let u = Double(i) / Double(count)
-                let freq = 220.0 - 125.0 * u
-                phase += freq / sampleRate
-                let thump = sin(phase * .pi * 2.0)
-
-                seed = seed &* 2862933555777941757 &+ 3037000493
-                let white = (Double((seed >> 33) & 0xFFFF) / 32768.0) - 1.0
-                lp += 0.18 * (white - lp)
-
-                let env = exp(-u * 6.5) * min(1.0, u / 0.05)
-                out[i] = Float((thump * 0.65 + lp * 0.45) * env * 0.28 * gain)
-            }
-        }
-    }
-
-    /// Playful swirling dizzy chime for `Spin and fall`.
-    private func synthesizeSpinDizzy() -> AVAudioPCMBuffer {
-        let duration = 0.58
-        return makeBuffer(duration: duration) { out, count in
-            var phase = 0.0
-            for i in 0..<count {
-                let u = Double(i) / Double(count)
-                let wobble = sin(u * .pi * 10.0) * 110.0
-                let freq = (760.0 - 300.0 * u) + wobble
-                phase += freq / sampleRate
-                let env = min(1.0, u / 0.06) * pow(1.0 - u, 1.35)
-                let tone = sin(phase * .pi * 2.0) * 0.7 + sin(phase * .pi * 4.0) * 0.22
-                out[i] = Float(tone * env * 0.24)
-            }
-        }
-    }
-
-    /// Gentle rolling swoosh for `Roll` on scroll.
-    private func synthesizeRollWhoosh() -> AVAudioPCMBuffer {
-        let duration = 0.18
-        return makeBuffer(duration: duration) { out, count in
-            var seed: UInt64 = 0x9011CAFE
-            var lp = 0.0
-            var prev = 0.0
-            for i in 0..<count {
-                let u = Double(i) / Double(count)
-                seed = seed &* 6364136223846793005 &+ 1442695040888963407
-                let white = (Double((seed >> 33) & 0xFFFF) / 32768.0) - 1.0
-                let cutoff = 0.05 + 0.16 * sin(u * .pi)
-                lp += cutoff * (white - lp)
-                let hp = lp - prev * 0.82
-                prev = lp
-                let env = sin(u * .pi)
-                out[i] = Float(hp * env * 0.28)
-            }
-        }
-    }
-
-    /// Tiny upward feline "mrrp" chirp on waking up.
-    private func synthesizeWakeTrill() -> AVAudioPCMBuffer {
-        let duration = 0.20
-        return makeBuffer(duration: duration) { out, count in
-            var phase = 0.0
-            for i in 0..<count {
-                let t = Double(i) / sampleRate
-                let u = Double(i) / Double(count)
-                let freq = 420.0 + 270.0 * pow(u, 0.85) + 18.0 * sin(2.0 * .pi * 32.0 * t)
-                phase += freq / sampleRate
-                let env = sin(u * .pi) * (0.75 + 0.25 * sin(2.0 * .pi * 28.0 * t))
-                let tone = sin(phase * .pi * 2.0) * 0.75 + sin(phase * .pi * 4.0) * 0.20
-                out[i] = Float(tone * env * 0.22)
-            }
-        }
+        out.frameLength = AVAudioFrameCount(count)
+        dstPtr.update(from: srcPtr.advanced(by: startIdx), count: count)
+        return out
     }
 }

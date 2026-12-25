@@ -1,6 +1,7 @@
 import Foundation
+import CoreGraphics
 
-/// All 16 procedural animation clips matching the Cat cursor mechanism catalog.
+/// All animation clips matching the cat-cursor-xi.vercel.app CatClips catalog (plus Drag).
 public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
     case idle
     case walk
@@ -44,64 +45,64 @@ public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Logical frame count used for the Mechanism scrubber and Sprite sheet views.
+    /// Exact logical frame count from cat-cursor-xi.vercel.app `CatClips`.
     public var frameCount: Int {
         switch self {
-        case .idle: return 24
+        case .idle: return 32
         case .walk: return 16
         case .run: return 12
         case .sit: return 32
-        case .loading: return 24
-        case .lieDown: return 16
+        case .loading: return 32
+        case .lieDown: return 32
         case .sleep: return 32
-        case .wakeUp: return 16
+        case .wakeUp: return 42
         case .leftPaw: return 16
         case .rightPaw: return 16
         case .bothPaws: return 20
         case .drag: return 16
-        case .spinAndFall: return 32
+        case .spinAndFall: return 48
         case .purrAndTurn: return 40
         case .stretch: return 24
         case .meow: return 28
-        case .roll: return 16
+        case .roll: return 24
         }
     }
 
-    /// Base playback duration in seconds for a full cycle at 1.0x speed.
+    /// Exact playback duration in seconds from cat-cursor-xi.vercel.app `CatClips`.
     public var duration: Double {
         switch self {
-        case .idle: return 1.8
-        case .walk: return 0.62
-        case .run: return 0.42
-        case .sit: return 2.2
-        case .loading: return 1.5
-        case .lieDown: return 0.82
-        case .sleep: return 2.6
-        case .wakeUp: return 1.55
-        case .leftPaw: return 0.24
-        case .rightPaw: return 0.24
-        case .bothPaws: return 0.29
-        case .drag: return 0.46
-        case .spinAndFall: return 1.45
-        case .purrAndTurn: return 1.65
-        case .stretch: return 1.20
-        case .meow: return 1.10
-        case .roll: return 0.56
+        case .idle: return 4.0
+        case .walk: return 0.72
+        case .run: return 0.44
+        case .sit: return 4.0
+        case .loading: return 3.2
+        case .lieDown: return 2.1
+        case .sleep: return 3.6
+        case .wakeUp: return 2.8
+        case .leftPaw: return 0.42
+        case .rightPaw: return 0.42
+        case .bothPaws: return 0.52
+        case .drag: return 0.72
+        case .spinAndFall: return 3.6
+        case .purrAndTurn: return 2.6
+        case .stretch: return 2.8
+        case .meow: return 1.1
+        case .roll: return 0.64
         }
     }
 
     /// Whether this clip loops continuously rather than finishing as a one-shot action.
     public var loops: Bool {
         switch self {
-        case .idle, .walk, .run, .sit, .loading, .sleep, .roll, .drag:
+        case .idle, .walk, .run, .sit, .loading, .sleep, .stretch, .roll, .drag:
             return true
-        case .lieDown, .wakeUp, .leftPaw, .rightPaw, .bothPaws, .spinAndFall, .purrAndTurn, .stretch, .meow:
+        case .lieDown, .wakeUp, .leftPaw, .rightPaw, .bothPaws, .spinAndFall, .purrAndTurn, .meow:
             return false
         }
     }
 }
 
-/// Available feline coat palettes.
+/// Available feline coat palettes (Black & Orange match cat-cursor-xi.vercel.app verbatim).
 public enum CatCoat: String, CaseIterable, Codable, Sendable, Identifiable {
     case black
     case orange
@@ -164,7 +165,7 @@ public enum PointerDotStyle: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-/// Lightweight 3D vector used by the procedural skeleton and projection pipeline.
+/// Lightweight 3D vector used by the procedural skeleton, IK solver, and projection pipeline.
 public struct Vec3: Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -205,9 +206,9 @@ public struct Vec3: Equatable, Sendable {
     }
 
     @inlinable
-    public func normalized() -> Vec3 {
+    public func normalized(fallback: Vec3 = Vec3(0, 0, 1)) -> Vec3 {
         let len = length
-        guard len > 1e-6 else { return .zero }
+        guard len > 1e-6 else { return fallback }
         return Vec3(x / len, y / len, z / len)
     }
 
@@ -217,11 +218,48 @@ public struct Vec3: Equatable, Sendable {
     }
 
     @inlinable
+    public func cross(_ other: Vec3) -> Vec3 {
+        Vec3(
+            y * other.z - z * other.y,
+            z * other.x - x * other.z,
+            x * other.y - y * other.x
+        )
+    }
+
+    @inlinable
     public func lerped(to target: Vec3, t: Double) -> Vec3 {
         Vec3(
             x + (target.x - x) * t,
             y + (target.y - y) * t,
             z + (target.z - z) * t
+        )
+    }
+
+    /// Quadratic Bezier evaluation at `t`.
+    @inlinable
+    public static func bezier(_ a: Vec3, _ b: Vec3, _ c: Vec3, t: Double) -> Vec3 {
+        let k = 1.0 - t
+        let w0 = k * k
+        let w1 = 2.0 * k * t
+        let w2 = t * t
+        return Vec3(
+            a.x * w0 + b.x * w1 + c.x * w2,
+            a.y * w0 + b.y * w1 + c.y * w2,
+            a.z * w0 + b.z * w1 + c.z * w2
+        )
+    }
+
+    /// Rodrigues rotation around unit axis `axis` by `angle` radians.
+    @inlinable
+    public func rotated(around axis: Vec3, by angle: Double) -> Vec3 {
+        let c = cos(angle)
+        let s = sin(angle)
+        let d = self.dot(axis) * (1.0 - c)
+        let cr = axis.cross(self)
+        return Vec3(
+            x * c + cr.x * s + axis.x * d,
+            y * c + cr.y * s + axis.y * d,
+            z * c + cr.z * s + axis.z * d
         )
     }
 
@@ -250,7 +288,7 @@ public struct Vec3: Equatable, Sendable {
     }
 }
 
-/// Facial expression states driven by clips and blink cycles.
+/// Facial expression summary (derived from continuous `CatPose.eyes` & `CatPose.mouth`).
 public enum CatExpression: String, Sendable {
     case neutral
     case blink
@@ -272,22 +310,40 @@ public enum CatSoundCue: Equatable, Sendable {
     case wakeStretch
 }
 
-/// Live visual FX flags computed for a specific animation pose.
-public struct CatFXState: Sendable {
-    public var meowBubbleAlpha: Double = 0
-    public var meowBubbleScale: Double = 1
-    public var purrIntensity: Double = 0
-    public var purrPhase: Double = 0
-    public var dizzyIntensity: Double = 0
-    public var dizzyPhase: Double = 0
-    public var sleepZPhase: Double = 0
-    public var sleepZAlpha: Double = 0
-    public var loadingPhase: Double = 0
-    public var loadingAlpha: Double = 0
-    public var swatIntensity: Double = 0
-    public var swatSide: Int = 0 // -1 left, 1 right, 2 both
-    public var rollTuck: Double = 0 // 0 = normal cat, 1 = curled rolling ball
-    public var rollSpinAngle: Double = 0
+/// Exact FX channel set ported from cat-cursor-xi.vercel.app `CatPose.fx`.
+public struct CatFXState: Equatable, Sendable {
+    public var zzz: Double = 0
+    public var hearts: Double = 0
+    public var stars: Double = 0
+    public var impactL: Double = 0
+    public var impactR: Double = 0
+    public var purr: Double = 0
+    public var meow: Double = 0
+    public var loud: Double = 1
+    public var boil: Double = 0
+    public var phase: Double = 0
 
-    public init() {}
+    public init(
+        zzz: Double = 0,
+        hearts: Double = 0,
+        stars: Double = 0,
+        impactL: Double = 0,
+        impactR: Double = 0,
+        purr: Double = 0,
+        meow: Double = 0,
+        loud: Double = 1,
+        boil: Double = 0,
+        phase: Double = 0
+    ) {
+        self.zzz = zzz
+        self.hearts = hearts
+        self.stars = stars
+        self.impactL = impactL
+        self.impactR = impactR
+        self.purr = purr
+        self.meow = meow
+        self.loud = loud
+        self.boil = boil
+        self.phase = phase
+    }
 }

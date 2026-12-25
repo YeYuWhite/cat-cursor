@@ -25,6 +25,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ICONSET_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/${APP_NAME}"
 chmod +x "$MACOS_DIR/${APP_NAME}"
 
+echo "==> Bundling original cat audio assets..."
+cp -R "$ROOT_DIR/Sources/CatCursor/Resources/Sounds" "$RESOURCES_DIR/Sounds"
+
 echo "==> Generating vector sticker AppIcon.icns..."
 MASTER_ICON="$ROOT_DIR/build/icon_1024.png"
 "$BIN_PATH" --export-icon "$MASTER_ICON" 1024

@@ -10,20 +10,22 @@ final class CatCursorCoreTests: XCTestCase {
             for frame in 0..<clip.frameCount {
                 let t = Double(frame) / Double(max(1, clip.frameCount - 1))
                 let pose = CatAnimations.evaluate(clip: clip, progress: t)
-                XCTAssertEqual(pose.tail.count, 8, "Tail should have 8 joints for \(clip)")
-                XCTAssertFalse(pose.head.x.isNaN || pose.head.y.isNaN || pose.head.z.isNaN)
-                XCTAssertFalse(pose.pelvis.y.isNaN)
-                XCTAssertFalse(pose.extraYaw.isNaN)
+                let solved = CatRigSolver.solve(pose)
+                XCTAssertEqual(solved.tail.count, CatRigSpec.tailN + 1, "Tail should have 13 joints for \(clip)")
+                XCTAssertFalse(solved.head.x.isNaN || solved.head.y.isNaN || solved.head.z.isNaN)
+                XCTAssertFalse(solved.pelvis.y.isNaN)
+                XCTAssertFalse(pose.root.yaw.isNaN)
             }
         }
     }
 
     func testProjectionProducesFiniteCoordinatesAcross360Degrees() {
         let pose = CatAnimations.evaluate(clip: .walk, progress: 0.25)
+        let solved = CatRigSolver.solve(pose)
         for deg in stride(from: -180, through: 180, by: 45) {
             let yaw = Double(deg) * .pi / 180.0
             let proj = CatProjection(center: CGPoint(x: 100, y: 100), pixelsPerUnit: 50, yaw: yaw)
-            let pHead = proj.project(pose.head)
+            let pHead = proj.project(solved.head)
             XCTAssertFalse(pHead.point.x.isNaN)
             XCTAssertFalse(pHead.point.y.isNaN)
             XCTAssertGreaterThan(pHead.scale, 0.2)
@@ -157,47 +159,49 @@ final class CatCursorCoreTests: XCTestCase {
 
     func testForwardGaitLegsNeverMoonwalkAcrossWalkRunAndDrag() {
         // Mathematical kinematics invariant (+Z is forward):
-        // - When a paw is LIFTED in air (swing phase, t = 0.25), dz/dt MUST be > 0 (swinging forward!)
-        // - When a paw is PLANTED on ground (stance phase, t = 0.75), dz/dt MUST be < 0 (pushing backward!)
+        // - During swing phase (lifted in air), dz/dt MUST be > 0 (swinging forward!)
+        // - During stance phase (planted on ground), dz/dt MUST be < 0 (pushing backward!)
         let eps = 0.01
 
-        // 1. Walk: check all 4 paws
-        let walkPaws: [(String, Double, (CatPose) -> Vec3)] = [
-            ("FL", 0.00, { $0.flPaw }),
-            ("BR", 0.25, { $0.brPaw }),
-            ("FR", 0.50, { $0.frPaw }),
-            ("BL", 0.75, { $0.blPaw })
+        // 1. Walk (`clips.js`: duty = 0.62; phases BL=0, FL=0.25, BR=0.5, FR=0.75)
+        let walkPaws: [(String, Double, (CatPose) -> CatPose.LegTarget)] = [
+            ("BL", 0.00, { $0.legBL }),
+            ("FL", 0.25, { $0.legFL }),
+            ("BR", 0.50, { $0.legBR }),
+            ("FR", 0.75, { $0.legFR })
         ]
         for (name, offset, getter) in walkPaws {
-            let swingT = (1.25 - offset).truncatingRemainder(dividingBy: 1.0)
+            let swingT = (offset + 0.81).truncatingRemainder(dividingBy: 1.0)
             let pA = getter(CatAnimations.evaluate(clip: .walk, progress: swingT - eps))
             let pB = getter(CatAnimations.evaluate(clip: .walk, progress: swingT + eps))
             XCTAssertGreaterThan(pB.z, pA.z, "Walk \(name) must swing FORWARD (+Z) while lifted")
-            XCTAssertGreaterThan(pA.y, 0.12, "Walk \(name) must be lifted during swing phase")
+            XCTAssertGreaterThan(pA.y, 4.0, "Walk \(name) must be lifted during swing phase")
 
-            let stanceT = (1.75 - offset).truncatingRemainder(dividingBy: 1.0)
+            let stanceT = (offset + 0.31).truncatingRemainder(dividingBy: 1.0)
             let sA = getter(CatAnimations.evaluate(clip: .walk, progress: stanceT - eps))
             let sB = getter(CatAnimations.evaluate(clip: .walk, progress: stanceT + eps))
             XCTAssertLessThan(sB.z, sA.z, "Walk \(name) must push BACKWARD (-Z) while planted on ground")
-            XCTAssertEqual(sA.y, 0.07, accuracy: 0.005, "Walk \(name) must stay planted during stance")
+            XCTAssertEqual(sA.y, 0.0, accuracy: 0.01, "Walk \(name) must stay planted during stance")
         }
 
-        // 2. Run: check FL (offset 0.0) and BL (offset 0.5)
-        let runFLSwingA = CatAnimations.evaluate(clip: .run, progress: 0.25 - eps).flPaw
-        let runFLSwingB = CatAnimations.evaluate(clip: .run, progress: 0.25 + eps).flPaw
+        // 2. Run (`clips.js`: duty = 0.27; FL offset = 0.51)
+        let runFLSwingT = (0.51 + 0.635).truncatingRemainder(dividingBy: 1.0)
+        let runFLSwingA = CatAnimations.evaluate(clip: .run, progress: runFLSwingT - eps).legFL
+        let runFLSwingB = CatAnimations.evaluate(clip: .run, progress: runFLSwingT + eps).legFL
         XCTAssertGreaterThan(runFLSwingB.z, runFLSwingA.z, "Run FL must swing FORWARD while lifted")
 
-        let runFLStanceA = CatAnimations.evaluate(clip: .run, progress: 0.75 - eps).flPaw
-        let runFLStanceB = CatAnimations.evaluate(clip: .run, progress: 0.75 + eps).flPaw
+        let runFLStanceT = (0.51 + 0.135).truncatingRemainder(dividingBy: 1.0)
+        let runFLStanceA = CatAnimations.evaluate(clip: .run, progress: runFLStanceT - eps).legFL
+        let runFLStanceB = CatAnimations.evaluate(clip: .run, progress: runFLStanceT + eps).legFL
         XCTAssertLessThan(runFLStanceB.z, runFLStanceA.z, "Run FL must pull BACKWARD during stance")
 
-        // 3. Drag: check hind leg BL (offset 0.0) propels backward when planted
-        let dragBLSwingA = CatAnimations.evaluate(clip: .drag, progress: 0.25 - eps).blPaw
-        let dragBLSwingB = CatAnimations.evaluate(clip: .drag, progress: 0.25 + eps).blPaw
+        // 3. Drag: hind leg BL (offset = 0.0) propels backward when planted
+        let dragBLSwingA = CatAnimations.evaluate(clip: .drag, progress: 0.81 - eps).legBL
+        let dragBLSwingB = CatAnimations.evaluate(clip: .drag, progress: 0.81 + eps).legBL
         XCTAssertGreaterThan(dragBLSwingB.z, dragBLSwingA.z, "Drag BL must swing FORWARD while lifted")
 
-        let dragBLStanceA = CatAnimations.evaluate(clip: .drag, progress: 0.75 - eps).blPaw
-        let dragBLStanceB = CatAnimations.evaluate(clip: .drag, progress: 0.75 + eps).blPaw
+        let dragBLStanceA = CatAnimations.evaluate(clip: .drag, progress: 0.31 - eps).legBL
+        let dragBLStanceB = CatAnimations.evaluate(clip: .drag, progress: 0.31 + eps).legBL
         XCTAssertLessThan(dragBLStanceB.z, dragBLStanceA.z, "Drag BL must push BACKWARD while planted")
     }
 
@@ -236,8 +240,8 @@ final class CatCursorCoreTests: XCTestCase {
         var seen: Set<CatClip> = []
         var sawDrowsySit = false
 
-        // Simulate 6 seconds of stillness at canonical perch
-        for _ in 0..<(6 * 30) {
+        // Simulate 7 seconds of stillness at canonical perch (lieDown is 2.1s)
+        for _ in 0..<(7 * 30) {
             let snap = sm.tick(dt: 1.0 / 30.0)
             seen.insert(snap.clip)
             if snap.clip == .sit && snap.pose.expression == .sleepy {
@@ -340,8 +344,8 @@ final class CatCursorCoreTests: XCTestCase {
                     let drift = hypot(Double(sm.position.x - anchor.x), Double(sm.position.y - anchor.y))
                     XCTAssertLessThan(drift, 6.0, "Planted fascinated cat must not chase cursor back-and-forth")
                 }
-                minHeadYaw = min(minHeadYaw, snap.pose.headYaw)
-                maxHeadYaw = max(maxHeadYaw, snap.pose.headYaw)
+                minHeadYaw = min(minHeadYaw, snap.pose.head.yaw)
+                maxHeadYaw = max(maxHeadYaw, snap.pose.head.yaw)
             }
         }
         XCTAssertTrue(enteredTracking, "Rhythmic medium-fast left-right waving should trigger fascinated head-tracking")
