@@ -13,9 +13,12 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/macOS-14%2B-050505?style=flat-square&logo=apple&logoColor=E9B53A" alt="macOS 14+" />
+  <a href="https://github.com/wxwxOk/cat-cursor/releases/latest">
+    <img src="https://img.shields.io/github/v/release/wxwxOk/cat-cursor?style=flat-square&color=E9B53A&label=Release" alt="最新版本" />
+  </a>
+  <img src="https://img.shields.io/badge/macOS-14%2B%20(Universal)-050505?style=flat-square&logo=apple&logoColor=E9B53A" alt="macOS 14+ 通用版" />
   <img src="https://img.shields.io/badge/Swift-6.0-050505?style=flat-square&logo=swift&logoColor=E9B53A" alt="Swift 6" />
-  <img src="https://img.shields.io/badge/第三方依赖-0-E9B53A?style=flat-square&logoColor=050505" alt="零依赖" />
+  <img src="https://img.shields.io/badge/第三方依赖-0-050505?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/程序化动画-17%20段-050505?style=flat-square" alt="17 段动画" />
   <img src="https://img.shields.io/badge/License-MIT-050505?style=flat-square" alt="MIT License" />
 </p>
@@ -23,6 +26,14 @@
 <br />
 
 <img src="docs/media/hero-demo.gif" alt="Cat Cursor for macOS 桌面交互实机演示" width="880" />
+
+<br />
+
+<p>
+  <a href="https://github.com/wxwxOk/cat-cursor/releases/latest">
+    <img src="https://img.shields.io/badge/DOWNLOAD-macOS%20通用安装包%20(.dmg%20%2F%20.zip)-E9B53A?style=for-the-badge&logo=apple&logoColor=050505" alt="下载 Cat Cursor macOS 安装包" />
+  </a>
+</p>
 
 </div>
 
@@ -112,14 +123,24 @@
 
 ---
 
-## 构建与运行
+## 下载安装与源码构建
 
-### 环境要求
+### 直接下载安装包（推荐）
 
-- **macOS 14.0 (Sonoma)** 及以上（原生支持 Apple Silicon 与 Intel）
-- **Swift 6.0+** / Xcode Command Line Tools
+前往 [GitHub Releases](https://github.com/wxwxOk/cat-cursor/releases/latest) 下载最新的 macOS 通用版（同时原生支持 Apple Silicon 与 Intel，要求 macOS 14+）：
 
-### 快速开始
+1. 下载 **`CatCursor-v1.0.0-macos-universal.dmg`**（或 `.zip` 压缩包）。
+2. 打开 DMG 并将 **`CatCursor.app`** 拖入 **`Applications`** 应用程序目录。
+3. 由于安装包采用本地自签名（未使用付费 Apple Developer 证书公证），如首次打开遇到系统“已损坏 / 无法验证开发者”提示，在终端执行一次以下命令解除隔离标记即可：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/CatCursor.app
+open /Applications/CatCursor.app
+```
+
+### 从源码构建
+
+环境要求：**macOS 14.0 (Sonoma)** 及以上、**Swift 6.0+** / Xcode Command Line Tools。
 
 ```bash
 # 克隆仓库
@@ -132,11 +153,12 @@ swift test
 # 编译 Release 版本、生成矢量 AppIcon.icns、打包音频资源并自签名输出 build/CatCursor.app
 ./scripts/build-app.sh
 
+# 或编译 Apple Silicon + Intel 通用二进制版本
+./scripts/build-app.sh --universal
+
 # 启动菜单栏应用
 open build/CatCursor.app
 ```
-
-如需长期使用，可将生成的 `build/CatCursor.app` 拖入 `/Applications` 应用程序目录。
 
 ### 命令行校验与导出工具
 

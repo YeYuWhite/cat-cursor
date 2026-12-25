@@ -9,11 +9,18 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ICONSET_DIR="$ROOT_DIR/build/AppIcon.iconset"
 
-echo "==> Building ${APP_NAME} (release)..."
-cd "$ROOT_DIR"
-swift build -c release
+BUILD_ARGS=(-c release)
+BUILD_LABEL="release"
+if [[ "${1:-}" == "--universal" ]]; then
+  BUILD_ARGS+=(--arch arm64 --arch x86_64)
+  BUILD_LABEL="release (universal: arm64 + x86_64)"
+fi
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+echo "==> Building ${APP_NAME} (${BUILD_LABEL})..."
+cd "$ROOT_DIR"
+swift build "${BUILD_ARGS[@]}"
+
+BIN_PATH="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)/${APP_NAME}"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: compiled binary not found at $BIN_PATH" >&2
   exit 1

@@ -13,9 +13,12 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/macOS-14%2B-050505?style=flat-square&logo=apple&logoColor=E9B53A" alt="macOS 14+" />
+  <a href="https://github.com/wxwxOk/cat-cursor/releases/latest">
+    <img src="https://img.shields.io/github/v/release/wxwxOk/cat-cursor?style=flat-square&color=E9B53A&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/macOS-14%2B%20(Universal)-050505?style=flat-square&logo=apple&logoColor=E9B53A" alt="macOS 14+ Universal" />
   <img src="https://img.shields.io/badge/Swift-6.0-050505?style=flat-square&logo=swift&logoColor=E9B53A" alt="Swift 6" />
-  <img src="https://img.shields.io/badge/Dependencies-Zero-E9B53A?style=flat-square&logoColor=050505" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/Dependencies-Zero-050505?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/Animations-17%20Procedural%20Clips-050505?style=flat-square" alt="17 Animations" />
   <img src="https://img.shields.io/badge/License-MIT-050505?style=flat-square" alt="MIT License" />
 </p>
@@ -23,6 +26,14 @@
 <br />
 
 <img src="docs/media/hero-demo.gif" alt="Cat Cursor for macOS live desktop companion demo" width="880" />
+
+<br />
+
+<p>
+  <a href="https://github.com/wxwxOk/cat-cursor/releases/latest">
+    <img src="https://img.shields.io/badge/DOWNLOAD-macOS%20Universal%20(.dmg%20%2F%20.zip)-E9B53A?style=for-the-badge&logo=apple&logoColor=050505" alt="Download Cat Cursor for macOS" />
+  </a>
+</p>
 
 </div>
 
@@ -112,14 +123,24 @@ Unlike conventional cursor replacements that swap flat bitmap sheets, `CatCursor
 
 ---
 
-## Build & Run
+## Download & Build
 
-### Requirements
+### Pre-built App (Recommended)
 
-- **macOS 14.0 (Sonoma)** or later (Apple Silicon & Intel)
-- **Swift 6.0+** / Xcode Command Line Tools
+Download the latest universal macOS build (Apple Silicon & Intel, macOS 14+) from [GitHub Releases](https://github.com/wxwxOk/cat-cursor/releases/latest):
 
-### Quick Start
+1. Download **`CatCursor-v1.0.0-macos-universal.dmg`** (or `.zip`).
+2. Open the DMG and drag **`CatCursor.app`** into **`Applications`**.
+3. Because the app is ad-hoc signed (not notarized with a paid Apple Developer ID), if macOS Gatekeeper blocks the first launch, clear the quarantine attribute once:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/CatCursor.app
+open /Applications/CatCursor.app
+```
+
+### Build from Source
+
+Requires **macOS 14.0 (Sonoma)** or later and **Swift 6.0+** / Xcode Command Line Tools.
 
 ```bash
 # Clone the repository
@@ -132,11 +153,12 @@ swift test
 # Build release binary, generate AppIcon.icns, bundle audio assets, and ad-hoc sign build/CatCursor.app
 ./scripts/build-app.sh
 
+# Or build a Universal Binary (arm64 + x86_64)
+./scripts/build-app.sh --universal
+
 # Launch the Menu Bar app
 open build/CatCursor.app
 ```
-
-To install permanently, drag `build/CatCursor.app` into `/Applications`.
 
 ### Utility & Verification CLI Flags
 
