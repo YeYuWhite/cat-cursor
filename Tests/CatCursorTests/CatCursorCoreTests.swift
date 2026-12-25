@@ -279,6 +279,123 @@ final class CatCursorCoreTests: XCTestCase {
         XCTAssertTrue(chaseSnap.clip == .walk || chaseSnap.clip == .run)
     }
 
+    func testSitToLieDownToSleepNeverStandsUpOrTwitches() {
+        let sm = CatStateMachine(initialPosition: CGPoint(x: 200, y: 200), pixelsPerUnit: 46.0)
+        let dt = 1.0 / 60.0
+
+        var prevPose: CatPose?
+        var prevClip: CatClip?
+        var enteredSettledSit = false
+        var sawLieDown = false
+        var firstLieDownProgress: Double?
+        var sawSleep = false
+
+        var maxPelvisY = -Double.greatestFiniteMagnitude
+        var minBackLegZ = Double.greatestFiniteMagnitude
+        var maxTailLift = -Double.greatestFiniteMagnitude
+        var maxPelvisStep = 0.0
+        var maxChestStep = 0.0
+        var maxHeadPitchStep = 0.0
+        var prevLieDownEyeOpen: Double?
+        var maxLieDownEyeOpen = 0.0
+
+        // Simulate 6.5 seconds of complete stillness at canonical perch at 60Hz
+        for _ in 0..<(6 * 60 + 30) {
+            let snap = sm.tick(dt: dt)
+            let p = snap.pose
+
+            if snap.clip == .sit && sm.idleDuration >= 2.0 {
+                enteredSettledSit = true
+            }
+
+            if enteredSettledSit {
+                if snap.clip == .lieDown {
+                    if !sawLieDown {
+                        sawLieDown = true
+                        firstLieDownProgress = snap.progress
+                    }
+                    maxLieDownEyeOpen = max(maxLieDownEyeOpen, p.eyes.open)
+                    if let prevEye = prevLieDownEyeOpen {
+                        XCTAssertLessThanOrEqual(
+                            p.eyes.open,
+                            prevEye + 1e-4,
+                            "Eyelids must close monotonically during drowsy sit -> lieDown (prev=\(prevEye), cur=\(p.eyes.open))"
+                        )
+                    }
+                    prevLieDownEyeOpen = p.eyes.open
+                }
+                if snap.clip == .sleep {
+                    sawSleep = true
+                }
+
+                maxPelvisY = max(maxPelvisY, p.pelvis.y)
+                minBackLegZ = min(minBackLegZ, min(p.legBL.z, p.legBR.z))
+                maxTailLift = max(maxTailLift, p.tail.lift)
+
+                if let prev = prevPose, prevClip != nil {
+                    let pelvisDelta = hypot(p.pelvis.y - prev.pelvis.y, p.pelvis.z - prev.pelvis.z)
+                    let chestDelta = hypot(p.chest.y - prev.chest.y, p.chest.z - prev.chest.z)
+                    let headPitchDelta = abs(p.head.pitch - prev.head.pitch)
+                    maxPelvisStep = max(maxPelvisStep, pelvisDelta)
+                    maxChestStep = max(maxChestStep, chestDelta)
+                    maxHeadPitchStep = max(maxHeadPitchStep, headPitchDelta)
+                }
+            }
+
+            prevPose = p
+            prevClip = snap.clip
+        }
+
+        XCTAssertTrue(sawLieDown, "Stationary sitting cat should transition through lieDown")
+        XCTAssertTrue(sawSleep, "Stationary sitting cat should finish lieDown and enter sleep")
+        XCTAssertEqual(
+            firstLieDownProgress ?? -1.0,
+            CatAnimations.lieDownSeatedProgress,
+            accuracy: 0.02,
+            "Entering lieDown from sit should start from seated handoff phase rather than standing 0.0"
+        )
+        // Standing idleZero has pelvis.y=28, legBL/BR.z=-17, tail.lift=50° (~0.87 rad)
+        XCTAssertLessThan(maxPelvisY, 16.0, "Cat must not stand back up during sit -> lieDown -> sleep (maxPelvisY=\(maxPelvisY))")
+        XCTAssertGreaterThan(minBackLegZ, -12.0, "Hind legs must not snap back to standing stance (minBackLegZ=\(minBackLegZ))")
+        XCTAssertLessThan(maxTailLift, 0.09, "Tail must not whip upward toward standing lift (maxTailLift=\(maxTailLift))")
+        XCTAssertLessThanOrEqual(maxLieDownEyeOpen, 0.43, "Drowsy eyes must not pop back wide open when starting lieDown")
+        XCTAssertLessThan(maxPelvisStep, 1.5, "Pelvis trajectory must stay smooth without abrupt twitch (maxPelvisStep=\(maxPelvisStep))")
+        XCTAssertLessThan(maxChestStep, 2.2, "Chest trajectory must stay smooth without abrupt twitch (maxChestStep=\(maxChestStep))")
+        XCTAssertLessThan(maxHeadPitchStep, 1.5 * CatPose.deg, "Drowsy head pitch must ramp smoothly without 1-frame snap")
+    }
+
+    func testManualLieDownPreservesFullSequenceFromStandingAndSkipsStandUpFromSitting() {
+        let dt = 1.0 / 60.0
+
+        // From standing (.idle): plays full clip starting near progress 0.0
+        let fromStand = CatStateMachine(initialPosition: CGPoint(x: 200, y: 200))
+        _ = fromStand.tick(dt: dt)
+        XCTAssertEqual(fromStand.currentClip, .idle)
+        fromStand.triggerManualClip(.lieDown)
+        let standSnap = fromStand.tick(dt: dt)
+        XCTAssertEqual(standSnap.clip, .lieDown)
+        XCTAssertLessThan(standSnap.progress, 0.05)
+
+        // From sitting (.sit): skips standing prefix and stays seated while lowering
+        let fromSit = CatStateMachine(initialPosition: CGPoint(x: 200, y: 200))
+        for _ in 0..<120 { // 2.0s -> settled in .sit
+            _ = fromSit.tick(dt: dt)
+        }
+        XCTAssertEqual(fromSit.currentClip, .sit)
+        fromSit.triggerManualClip(.lieDown)
+        let firstSitLieSnap = fromSit.tick(dt: dt)
+        XCTAssertEqual(firstSitLieSnap.clip, .lieDown)
+        XCTAssertEqual(firstSitLieSnap.progress, CatAnimations.lieDownSeatedProgress, accuracy: 0.02)
+
+        var maxPelvisY = firstSitLieSnap.pose.pelvis.y
+        for _ in 0..<100 {
+            let snap = fromSit.tick(dt: dt)
+            maxPelvisY = max(maxPelvisY, snap.pose.pelvis.y)
+        }
+        XCTAssertLessThan(maxPelvisY, 16.0, "Manual lieDown from sit must not stand up first")
+        XCTAssertEqual(fromSit.currentClip, .sleep)
+    }
+
     func testAllFourApproachDirectionsSettleToIdenticalCanonicalPerch() {
         let stopPoint = CGPoint(x: 500, y: 400)
         let starts = [

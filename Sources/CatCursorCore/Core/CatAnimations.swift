@@ -558,6 +558,12 @@ public enum CatAnimations {
 
     // MARK: - 7. Lie down (`Oq` + `Fq`)
 
+    /// Normalized progress where `lieDown` is fully settled in `sitBase` (including all
+    /// lagged secondary parts such as `.tail` lag 0.05 finishing at 0.31) and immediately
+    /// begins lowering from sitting into sleep (`0.36 -> 1.00`). Used by `CatStateMachine`
+    /// when transitioning directly from `.sit` so the cat does not stand back up first.
+    public static let lieDownSeatedProgress: Double = 0.36
+
     private static let lieDownSeq: HermiteSequence = {
         let q = over(sitBase) { p in
             p.eyes.open = 1

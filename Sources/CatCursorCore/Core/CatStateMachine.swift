@@ -186,6 +186,8 @@ public final class CatStateMachine: @unchecked Sendable {
     private var sleepAnchorPointer: CGPoint = .zero
     private var sitAnchorPointer: CGPoint = .zero
     private var standUpAnticTimer: Double = 0.0
+    private var drowsySitFactor: Double = 0.0
+    private var lieDownEyeCap: Double? = nil
 
     // Pending click-on-arrival lunge when clicking while cat is far behind cursor
     private var pendingClick: PendingClick?
@@ -401,8 +403,11 @@ public final class CatStateMachine: @unchecked Sendable {
 
     /// Manually triggers any clip (used by Menu Bar quick-action bar).
     public func triggerManualClip(_ clip: CatClip) {
+        let wasSitting = (currentClip == .sit)
+        let priorDrowsyFactor = wasSitting ? drowsySitFactor : 0.0
         idleDuration = 0
         isDrowsySitting = false
+        drowsySitFactor = 0.0
         isDragging = false
         isFascinatedTracking = false
         isPouncing = false
@@ -441,6 +446,8 @@ public final class CatStateMachine: @unchecked Sendable {
             activeOneShot = nil
             switchClip(to: .roll)
             pendingCues.append(.rollWhoosh)
+        case .lieDown:
+            enterLieDown(fromSitting: wasSitting, drowsyFactor: priorDrowsyFactor)
         case .sleep:
             activeOneShot = nil
             perchState = .settled
@@ -929,10 +936,13 @@ public final class CatStateMachine: @unchecked Sendable {
             rawPose = CatAnimations.evaluate(clip: currentClip, progress: progress, yaw: yaw, ambientTime: clock)
         }
 
-        // Layer 1: Drowsy half-lidded Sit expression right before lying down
-        if currentClip == .sit && isDrowsySitting {
-            rawPose.eyes.open = min(rawPose.eyes.open, 0.42)
-            rawPose.head.pitch += 4.0 * CatPose.deg
+        // Layer 1: Smooth drowsy half-lidded Sit expression and seamless eyelid carry-over into Lie down
+        if currentClip == .sit && drowsySitFactor > 0.001 {
+            let maxOpen = 1.0 - 0.58 * drowsySitFactor
+            rawPose.eyes.open = min(rawPose.eyes.open, maxOpen)
+            rawPose.head.pitch += 4.0 * CatPose.deg * drowsySitFactor
+        } else if currentClip == .lieDown, let eyeCap = lieDownEyeCap {
+            rawPose.eyes.open = min(rawPose.eyes.open, eyeCap)
         }
 
         // Layer 2: Sit -> Stand-up spring anticipation
@@ -1135,16 +1145,21 @@ public final class CatStateMachine: @unchecked Sendable {
         if config.idleSleepEnabled && perchState == .settled {
             if currentClip == .sleep {
                 isDrowsySitting = false
+                drowsySitFactor = 0.0
                 return
             }
             if idleDuration >= 3.6 {
+                let wasSitting = (currentClip == .sit)
+                let priorDrowsyFactor = wasSitting ? drowsySitFactor : 0.0
                 isDrowsySitting = false
+                drowsySitFactor = 0.0
                 sleepAnchorPointer = pointerPosition
-                triggerOneShot(.lieDown, interruptible: true, blendDuration: 0.10)
+                enterLieDown(fromSitting: wasSitting, drowsyFactor: priorDrowsyFactor)
                 return
             }
             if idleDuration >= 1.0 {
                 isDrowsySitting = idleDuration >= 2.5
+                drowsySitFactor = smoothstep(2.35, 2.75, idleDuration)
                 if currentClip != .sit {
                     sitAnchorPointer = pointerPosition
                     switchClip(to: .sit, blendDuration: 0.34)
@@ -1154,9 +1169,22 @@ public final class CatStateMachine: @unchecked Sendable {
         }
 
         isDrowsySitting = false
+        drowsySitFactor = 0.0
         if currentClip != .idle {
             switchClip(to: .idle)
         }
+    }
+
+    private func enterLieDown(fromSitting: Bool, drowsyFactor: Double) {
+        let startProgress = fromSitting ? CatAnimations.lieDownSeatedProgress : 0.0
+        let eyeCap: Double? = (fromSitting && drowsyFactor > 0.01) ? (1.0 - 0.58 * drowsyFactor) : nil
+        triggerOneShot(
+            .lieDown,
+            interruptible: true,
+            blendDuration: fromSitting ? 0.18 : 0.10,
+            initialClipTime: startProgress * CatClip.lieDown.duration
+        )
+        lieDownEyeCap = eyeCap
     }
 
     private func stopRollImmediately() {
@@ -1168,18 +1196,33 @@ public final class CatStateMachine: @unchecked Sendable {
         scrollIdleTimer = 0
     }
 
-    private func triggerOneShot(_ clip: CatClip, interruptible: Bool, blendDuration: Double = 0.10) {
+    private func triggerOneShot(
+        _ clip: CatClip,
+        interruptible: Bool,
+        blendDuration: Double = 0.10,
+        initialClipTime: Double = 0.0
+    ) {
         if !interruptible && activeOneShot != nil { return }
         activeOneShot = clip
-        switchClip(to: clip, blendDuration: blendDuration)
+        switchClip(to: clip, blendDuration: blendDuration, initialClipTime: initialClipTime)
     }
 
-    private func switchClip(to newClip: CatClip, blendDuration: Double = 0.10) {
+    private func switchClip(
+        to newClip: CatClip,
+        blendDuration: Double = 0.10,
+        initialClipTime: Double = 0.0
+    ) {
         previousPose = lastEvaluatedPose
         blendProgress = 0.0
         activeBlendDuration = blendDuration
+        if newClip != .sit {
+            drowsySitFactor = 0.0
+        }
+        if newClip != .lieDown {
+            lieDownEyeCap = nil
+        }
         currentClip = newClip
-        clipTime = 0.0
+        clipTime = initialClipTime
     }
 
     private func recordMotionSample(position: CGPoint, speed: Double) {
