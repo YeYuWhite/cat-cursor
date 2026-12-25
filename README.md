@@ -198,3 +198,9 @@ cat-cursor/
 Inspired by the charming web experience **Cat cursor** (`cat-cursor-xi.vercel.app`), re-engineered from the ground up as a native macOS desktop companion in pure Swift.
 
 Released under the [MIT License](LICENSE).
+
+
+## 社区
+
+本开源项目已链接并认可 [LINUX DO 社区](https://linux.do)。
+
