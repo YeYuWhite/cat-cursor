@@ -76,6 +76,43 @@ public final class CatStateMachine: @unchecked Sendable {
         case uncurling
     }
 
+    private struct FootStep {
+        var u: Double = 0
+        var dur: Double
+        var startX: Double
+        var startZ: Double
+        var targetX: Double?
+        var targetZ: Double?
+        var liftHeight: Double
+    }
+
+    private struct FootTrack {
+        var x: Double
+        var z: Double
+        var y: Double = 0
+        var rx: Double = 0
+        var rz: Double = 0
+        var h: Double = 0
+        var step: FootStep? = nil
+        var down: Bool = true
+        var bx: Double = 0
+        var bz: Double = 0
+        var curl: Double = 0
+    }
+
+    private enum FootID: Int, CaseIterable {
+        case fl = 0, fr = 1, bl = 2, br = 3
+
+        var pair: FootID {
+            switch self {
+            case .fl: return .fr
+            case .fr: return .fl
+            case .bl: return .br
+            case .br: return .bl
+            }
+        }
+    }
+
     /// Canonical resting facing angle (radians): matches `cat-cursor-xi.vercel.app` (`DA = -π/4`),
     /// perched upper-right of the dot facing down-left 3/4 toward both the dot and the viewer.
     public static let canonicalRestYaw: Double = -.pi / 4.0
@@ -130,8 +167,22 @@ public final class CatStateMachine: @unchecked Sendable {
     private var runBankRoll: Double = 0.0
     private var currentChaseSpeed: Double = 0.0
 
-    // Canonical perch & idle lifecycle state
+    // Canonical perch & idle lifecycle state (ported from `controller.js` Z/G/X)
     private var perchState: PerchState = .settled
+    private var orbitDesiredYaw: Double = CatStateMachine.canonicalRestYaw
+    private var yawVelocity: Double = 0.0
+    private var yawTurnSign: Double = 0.0
+    private var prevGroundPos: (x: Double, z: Double)? = nil
+    private var groundVelocity: (x: Double, z: Double) = (0, 0)
+    private var smoothedGroundSpeed: Double = 0.0
+    private var feet: [FootTrack?] = [nil, nil, nil, nil]
+    private var lastFootScalePPU: Double = 34.0
+    private var tailTurnLagX: Double = 0.0
+    private var tailTurnLagV: Double = 0.0
+    private var gazeHeadYaw: Double = 0.0
+    private var gazeEyeX: Double = 0.0
+    private var gazeEyeY: Double = 0.0
+    private var gazeWeight: Double = 1.0
     private var sleepAnchorPointer: CGPoint = .zero
     private var sitAnchorPointer: CGPoint = .zero
     private var standUpAnticTimer: Double = 0.0
@@ -185,6 +236,8 @@ public final class CatStateMachine: @unchecked Sendable {
         )
         self.position = aligned
         self.targetPosition = aligned
+        self.lastFootScalePPU = pixelsPerUnit
+        self.prevGroundPos = screenPosToGroundRig(aligned)
     }
 
     // MARK: - External Event Inputs
@@ -507,21 +560,31 @@ public final class CatStateMachine: @unchecked Sendable {
         let isRollingNow = (rollStage != .inactive)
 
         // 6. Determine movement intent & perch state
-        let isPointerActivelyMoving = effectivePointerSpeed > 22.0 || smoothedPointerSpeed > 24.0
+        let isPointerActivelyMoving = effectivePointerSpeed > 22.0 || smoothedPointerSpeed > 24.0 || effectiveStepDist > 1.5
         if isPointerActivelyMoving && activeOneShot != .wakeUp && !isFascinatedTracking {
             perchState = .none
             idleDuration = 0
             isDrowsySitting = false
         }
 
+        // Keep foot world-coordinates coherent if render scale changed
+        if abs(pixelsPerUnit - lastFootScalePPU) > 0.1 {
+            resetFootTrackers()
+            lastFootScalePPU = pixelsPerUnit
+        }
+
         // 7. Compute desired yaw & body position across modes:
         //    (a) Fascinated Head-Tracking (planted in place, head swivels tracking dot!)
         //    (b) Pending Far-Click Lunge (high-speed dash to dot, firing slap on arrival!)
-        //    (c) Walking along outer arc to Canonical Perch (upper-right, facing down-left 3/4)
+        //    (c) Ground-Plane 3D Orbit to Canonical Perch (`Z` + `G()` from `controller.js`:
+        //        orbits smoothly around the cursor dot at fixed paw reach while facing it,
+        //        stepping paw-by-paw via `X()` until perched upper-right!)
         //    (d) Normal velocity-clamped elastic chase / action-pinned click & drag
         let prevYaw = yaw
+        let prevGround = prevGroundPos ?? screenPosToGroundRig(position)
         let scaleFactor = Double(pixelsPerUnit / 34.0)
         let activeClickPin = isDragging || activeOneShot == .leftPaw || activeOneShot == .rightPaw || activeOneShot == .bothPaws
+        var useCriticallyDampedYaw = false
 
         if let pending = pendingClick {
             // Sprint straight toward the dot to execute the click right on top of it (`e3_farclick`)!
@@ -583,42 +646,49 @@ public final class CatStateMachine: @unchecked Sendable {
                 }
             }
         } else if perchState == .walkingToPerch && !activeClickPin && !isRollingNow && activeOneShot == nil {
-            // Walk smoothly along an outer arc around the pointer dot to the canonical upper-right perch!
+            // Exact `controller.js` `Z` + `G()` ground-plane orbit around cursor dot:
+            // Angular speed `95 / reach` (~2.27 rad/s), keeping gaze & paws aimed at the cursor
+            // on the true 3D ground ellipse while `X()` steps each paw cleanly one by one!
+            fascinatedHeadYaw *= exp(-14.0 * dt)
+            fascinatedHeadRoll *= exp(-14.0 * dt)
+            currentChaseSpeed = 0
+            useCriticallyDampedYaw = true
+
+            let orbitAngularSpeed = 95.0 / CatRigSpec.pawReachRigUnits
+            let rem = Self.shortestAngleDelta(from: orbitDesiredYaw, to: Self.canonicalRestYaw)
+            let maxStep = orbitAngularSpeed * dt
+            if abs(rem) <= maxStep {
+                orbitDesiredYaw = Self.canonicalRestYaw
+            } else {
+                orbitDesiredYaw = Self.wrapAngle(orbitDesiredYaw + (rem >= 0 ? maxStep : -maxStep))
+            }
+            targetYaw = orbitDesiredYaw
+
+            // Advance yaw using the exact critically damped spring (`turn = 21, turnMax = 17`)
+            advanceYawCriticallyDamped(toward: targetYaw, dt: dt)
+
+            let ptrG = pointerToGroundRig(pointerPosition)
+            let curG = screenPosToGroundRig(position)
+            let goalX = ptrG.x - CatRigSpec.pawReachRigUnits * sin(yaw)
+            let goalZ = ptrG.z - CatRigSpec.pawReachRigUnits * cos(yaw)
+            let dx = goalX - curG.x
+            let dz = goalZ - curG.z
+            let dist = hypot(dx, dz)
+            let moveFrac = dist > 1e-6 ? min(1.0, (700.0 * dt) / dist) : 1.0
+            let nextX = curG.x + dx * moveFrac
+            let nextZ = curG.z + dz * moveFrac
+            position = groundRigToScreenPos(nextX, nextZ)
+
             let perchPos = canonicalPerchCenter(for: pointerPosition)
             targetPosition = perchPos
-            let orbitCenter = effectiveOrbitCenter(for: pointerPosition)
-            let curVecX = Double(position.x - orbitCenter.x)
-            let curVecY = Double(position.y - orbitCenter.y)
-            let goalVecX = Double(perchPos.x - orbitCenter.x)
-            let goalVecY = Double(perchPos.y - orbitCenter.y)
-            let curR = max(6.0, hypot(curVecX, curVecY))
-            let goalR = max(14.0 * scaleFactor, hypot(goalVecX, goalVecY))
-            let curAngle = atan2(curVecY, curVecX)
-            let goalAngle = atan2(goalVecY, goalVecX)
-            let angDiff = Self.shortestAngleDelta(from: curAngle, to: goalAngle)
-
-            let directDist = hypot(Double(perchPos.x - position.x), Double(perchPos.y - position.y))
-            if directDist <= 3.2 && abs(angDiff) < 0.18 {
-                position = perchPos
+            let yawErr = abs(Self.shortestAngleDelta(from: yaw, to: Self.canonicalRestYaw))
+            let perchDist = hypot(Double(perchPos.x - position.x), Double(perchPos.y - position.y))
+            if yawErr < 0.035 && perchDist < 2.2 {
                 perchState = .settled
                 targetYaw = Self.canonicalRestYaw
-                currentChaseSpeed = 0
-            } else {
-                let orbitR = max(goalR, 18.0 * scaleFactor)
-                let nextR = curR + (orbitR - curR) * (1.0 - exp(-10.0 * dt))
-                let maxAngStep = (135.0 * scaleFactor / max(14.0, nextR)) * dt
-                let angStep = min(abs(angDiff), maxAngStep) * (angDiff >= 0 ? 1.0 : -1.0)
-                let nextAngle = curAngle + angStep
-                let nextPos = CGPoint(
-                    x: orbitCenter.x + CGFloat(cos(nextAngle) * nextR),
-                    y: orbitCenter.y + CGFloat(sin(nextAngle) * nextR)
-                )
-                let stepDx = Double(nextPos.x - position.x)
-                let stepDy = Double(nextPos.y - position.y)
-                if hypot(stepDx, stepDy) > 0.25 {
-                    targetYaw = atan2(stepDx, -stepDy)
-                }
-                position = nextPos
+                orbitDesiredYaw = Self.canonicalRestYaw
+                // Leave ~0.5s calm upright settling before blending smoothly into Sit
+                idleDuration = max(idleDuration, 0.50)
             }
         } else {
             // Decay any leftover head-track offsets smoothly back to 0
@@ -632,20 +702,21 @@ public final class CatStateMachine: @unchecked Sendable {
                 } else if perchState == .settled {
                     targetYaw = Self.canonicalRestYaw
                 } else {
-                    let toPtrX = Double(pointerPosition.x - position.x)
-                    let toPtrY = Double(pointerPosition.y - position.y)
-                    let toPtrDist = hypot(toPtrX, toPtrY)
-                    if toPtrDist > 26.0 * scaleFactor && !isRollingNow {
-                        targetYaw = atan2(toPtrX, -toPtrY)
+                    let ptrG = pointerToGroundRig(pointerPosition)
+                    let curG = screenPosToGroundRig(position)
+                    let toPtrX = ptrG.x - curG.x
+                    let toPtrZ = ptrG.z - curG.z
+                    if hypot(toPtrX, toPtrZ) > CatRigSpec.pawReachRigUnits * 0.45 && !isRollingNow {
+                        targetYaw = atan2(toPtrX, toPtrZ)
                     }
                 }
             }
 
-            let desiredYawForAnchor = (perchState == .settled && !activeClickPin) ? Self.canonicalRestYaw : yaw
+            // Always align anchor to CURRENT `yaw` (never jump directly to `canonicalRestYaw`)
             targetPosition = Self.computeAlignedBodyCenter(
                 pointer: pointerPosition,
                 clip: currentClip,
-                yaw: desiredYawForAnchor,
+                yaw: yaw,
                 followMode: followMode,
                 pixelsPerUnit: pixelsPerUnit
             )
@@ -698,15 +769,36 @@ public final class CatStateMachine: @unchecked Sendable {
             }
         }
 
-        // Smooth 360° yaw tracking
-        let yawDelta = Self.shortestAngleDelta(from: yaw, to: targetYaw)
-        let yawRateGain: Double = isDragging ? 13.0 : (isFascinatedTracking ? 4.5 : (perchState == .walkingToPerch ? 11.0 : 15.0))
-        yaw = Self.wrapAngle(yaw + yawDelta * (1.0 - exp(-yawRateGain * dt)))
+        // Smooth 360° yaw tracking (skip when critically damped orbit already integrated yaw)
+        if !useCriticallyDampedYaw {
+            let yawDelta = Self.shortestAngleDelta(from: yaw, to: targetYaw)
+            let yawRateGain: Double = isDragging ? 13.0 : (isFascinatedTracking ? 4.5 : 15.0)
+            yaw = Self.wrapAngle(yaw + yawDelta * (1.0 - exp(-yawRateGain * dt)))
+            yawVelocity = Self.shortestAngleDelta(from: prevYaw, to: yaw) / dt
+        }
         let instantYawRate = Self.shortestAngleDelta(from: prevYaw, to: yaw) / dt
+
+        // Measure 3D ground-plane velocity for foot-pinning & body-inertia follow-through
+        let curGround = screenPosToGroundRig(position)
+        let gxVel = (curGround.x - prevGround.x) / dt
+        let gzVel = (curGround.z - prevGround.z) / dt
+        // Guard against discontinuous teleport jumps
+        if hypot(curGround.x - prevGround.x, curGround.z - prevGround.z) > 180.0 {
+            resetFootTrackers()
+            groundVelocity = (0, 0)
+        } else {
+            groundVelocity = (gxVel, gzVel)
+        }
+        prevGroundPos = curGround
+        let cYaw = cos(yaw), sYaw = sin(yaw)
+        let fwdVel = groundVelocity.x * sYaw + groundVelocity.z * cYaw
+        let latVel = groundVelocity.x * cYaw - groundVelocity.z * sYaw
+        let instSpeed = hypot(fwdVel, 0.45 * latVel)
+        smoothedGroundSpeed += (instSpeed - smoothedGroundSpeed) * (1.0 - exp(-dt / 0.045))
 
         // 8. Recompute body distance & locomotion / perch / idle state arbitration
         let bodyDistAfterStep = hypot(Double(targetPosition.x - position.x), Double(targetPosition.y - position.y))
-        let isChasing = !suppressedBySleepDeadzone && !suppressedBySitDeadzone && !isFascinatedTracking && (
+        let isChasing = !suppressedBySleepDeadzone && !suppressedBySitDeadzone && !isFascinatedTracking && perchState != .walkingToPerch && (
             isPointerActivelyMoving || bodyDistAfterStep > 4.2 || isPouncing
         )
 
@@ -731,23 +823,27 @@ public final class CatStateMachine: @unchecked Sendable {
         }
 
         // Motion-to-Still Perch state machine (`dwell` -> `walkingToPerch` -> `settled`)
+        // Mirrors `controller.js`: wait `faceAfter` (~0.42s), then step smoothly around to upper-right!
         if !isChasing && !isDragging && !isRollingNow && !isFascinatedTracking && pendingClick == nil && activeOneShot == nil && !isRestingAsleep {
             switch perchState {
             case .none:
                 let perchPos = canonicalPerchCenter(for: pointerPosition)
                 let distToPerch = hypot(Double(perchPos.x - position.x), Double(perchPos.y - position.y))
                 let yawErr = abs(Self.shortestAngleDelta(from: yaw, to: Self.canonicalRestYaw))
-                if distToPerch < 6.5 && yawErr < 0.38 {
-                    // Already at canonical upper-right perch (e.g. approached from NE -> SW)! Skip walk-around!
+                if distToPerch < 4.5 && yawErr < 0.16 {
+                    // Already facing the canonical upper-right perch: settle directly without unnecessary walk-around
                     perchState = .settled
                     targetYaw = Self.canonicalRestYaw
+                    orbitDesiredYaw = Self.canonicalRestYaw
                 } else {
                     perchState = .dwell(0.0)
                 }
             case .dwell(let elapsed):
                 let next = elapsed + dt
-                if next >= 0.34 {
+                if next >= 0.42 {
                     perchState = .walkingToPerch
+                    orbitDesiredYaw = yaw
+                    yawVelocity = 0
                 } else {
                     perchState = .dwell(next)
                 }
@@ -765,7 +861,7 @@ public final class CatStateMachine: @unchecked Sendable {
         switch currentClip {
         case .walk:
             if perchState == .walkingToPerch {
-                playbackRate = 0.96
+                playbackRate = 1.0
             } else {
                 playbackRate = min(1.55, max(0.75, max(smoothedPointerSpeed, currentChaseSpeed) / 210.0))
             }
@@ -780,6 +876,9 @@ public final class CatStateMachine: @unchecked Sendable {
         clipTime += dt * playbackRate
 
         // Priority arbitration: Drag > PendingClick > One-Shot > Scroll Roll > Fascinated Watch > Perch Walk > Busy > Locomotion/Idle
+        // Note: during `.walkingToPerch`, we report `.walk` (matching `controller.js` `Z ? "walk" : lA`)
+        // while evaluating the calm upright `idle` pose driven by world-space IK foot-stepping (`X()`),
+        // so the kitten genuinely steps paw-by-paw around the cursor to the upper-right!
         if isDragging {
             if currentClip != .drag { switchClip(to: .drag) }
         } else if pendingClick != nil {
@@ -802,9 +901,9 @@ public final class CatStateMachine: @unchecked Sendable {
         } else if isFascinatedTracking {
             if currentClip != .idle { switchClip(to: .idle, blendDuration: 0.07) }
         } else if perchState == .walkingToPerch {
-            if currentClip != .walk { switchClip(to: .walk, blendDuration: 0.08) }
+            if currentClip != .walk { switchClip(to: .walk, blendDuration: 0.14) }
         } else if isSystemBusy && !isChasing {
-            if currentClip != .loading { switchClip(to: .loading) }
+            if currentClip != .loading { switchClip(to: .loading, blendDuration: 0.30) }
         } else {
             selectLocomotionOrIdleClip(isMoving: isChasing)
         }
@@ -821,6 +920,10 @@ public final class CatStateMachine: @unchecked Sendable {
                 curl: rollCurl,
                 landingBounce: rollLandingBounce
             )
+        } else if perchState == .walkingToPerch && currentClip == .walk {
+            // Exact `controller.js` `Z` behavior: calm upright idle body + procedural paw-by-paw stepping (`X()`)!
+            progress = clipTime / max(0.01, CatClip.idle.duration)
+            rawPose = CatAnimations.evaluate(clip: .idle, progress: progress, yaw: yaw, ambientTime: clock)
         } else {
             progress = clipTime / max(0.01, currentClip.duration)
             rawPose = CatAnimations.evaluate(clip: currentClip, progress: progress, yaw: yaw, ambientTime: clock)
@@ -833,7 +936,7 @@ public final class CatStateMachine: @unchecked Sendable {
         }
 
         // Layer 2: Sit -> Stand-up spring anticipation
-        if standUpAnticTimer > 0 && (currentClip == .idle || currentClip == .walk) {
+        if standUpAnticTimer > 0 && (currentClip == .idle || currentClip == .walk) && perchState != .walkingToPerch {
             let w = sin((standUpAnticTimer / 0.16) * .pi)
             let antic = CatAnimations.evaluateSitStandUpAnticipation(weight: w)
             rawPose = CatAnimations.blend(rawPose, antic, weight: w * 0.78)
@@ -865,8 +968,24 @@ public final class CatStateMachine: @unchecked Sendable {
         if blendProgress < 1.0 {
             blendProgress = min(1.0, blendProgress + dt / max(0.02, activeBlendDuration))
         }
-        let finalPose = CatAnimations.blend(previousPose, rawPose, weight: blendProgress)
+        // Smooth C2 quintic easing for silky Sit / Idle / Walk transitions (matches `controller.js` `lV`)
+        let easedBlend = smoothQuintic(blendProgress)
+        var finalPose = CatAnimations.blend(previousPose, rawPose, weight: easedBlend)
+        // Store pre-overlay pose for future blend transitions (matches `controller.js` `_q.set(Xq)` before `MA`/`X`)
         lastEvaluatedPose = finalPose
+
+        // Layer 5: Subtle cursor gaze + tail turn follow-through (`MA()` in `controller.js`)
+        applyGazeAndInertia(&finalPose, dt: dt, groundPos: curGround, yawVel: instantYawRate)
+
+        // Layer 6: World-space IK foot-pinning & procedural step-by-step walking (`X()` in `controller.js`)
+        applyFootPinning(
+            &finalPose,
+            dt: dt,
+            groundPos: curGround,
+            groundVel: groundVelocity,
+            yawVel: instantYawRate,
+            isChasing: isChasing
+        )
 
         let emitted = pendingCues
         pendingCues.removeAll(keepingCapacity: true)
@@ -1028,7 +1147,7 @@ public final class CatStateMachine: @unchecked Sendable {
                 isDrowsySitting = idleDuration >= 2.5
                 if currentClip != .sit {
                     sitAnchorPointer = pointerPosition
-                    switchClip(to: .sit, blendDuration: 0.14)
+                    switchClip(to: .sit, blendDuration: 0.34)
                 }
                 return
             }
@@ -1193,6 +1312,265 @@ public final class CatStateMachine: @unchecked Sendable {
                 targetYaw = yaw >= 0 ? 0.35 : -0.35
             }
             switchClip(to: .idle, blendDuration: 0.08)
+        }
+    }
+
+    // MARK: - Ground-Plane Kinematics, Foot-Pinning (`X()`) & Gaze (`MA()`)
+
+    private func screenPosToGroundRig(_ screenCenter: CGPoint) -> (x: Double, z: Double) {
+        let rigS = CatProjection.rigScale(for: pixelsPerUnit)
+        let sinE = CatRigSpec.sinElev
+        let anchorY = Double(screenCenter.y) - pixelsPerUnit * CatProjection.renderAnchorYFactor
+        return (Double(screenCenter.x) / rigS, -anchorY / (rigS * sinE))
+    }
+
+    private func groundRigToScreenPos(_ gx: Double, _ gz: Double) -> CGPoint {
+        let rigS = CatProjection.rigScale(for: pixelsPerUnit)
+        let sinE = CatRigSpec.sinElev
+        let anchorX = gx * rigS
+        let anchorY = -gz * rigS * sinE
+        return CGPoint(x: anchorX, y: anchorY + pixelsPerUnit * CatProjection.renderAnchorYFactor)
+    }
+
+    private func pointerToGroundRig(_ pointer: CGPoint) -> (x: Double, z: Double) {
+        let extra = followMode.offsetPoints
+        let scaleFactor = CGFloat(pixelsPerUnit / 34.0)
+        let targetPt = CGPoint(x: pointer.x + extra.x * scaleFactor, y: pointer.y + extra.y * scaleFactor)
+        let rigS = CatProjection.rigScale(for: pixelsPerUnit)
+        let sinE = CatRigSpec.sinElev
+        return (Double(targetPt.x) / rigS, -Double(targetPt.y) / (rigS * sinE))
+    }
+
+    private func resetFootTrackers() {
+        feet = [nil, nil, nil, nil]
+    }
+
+    /// Critically damped yaw spring ported from `controller.js` (`G()`, `pA.turn = 21, turnMax = 17`).
+    private func advanceYawCriticallyDamped(toward goal: Double, dt: Double) {
+        var delta = Self.shortestAngleDelta(from: yaw, to: goal)
+        if abs(delta) > 2.6 && yawTurnSign == 0 {
+            yawTurnSign = sin(yaw) > 0 ? -1.0 : 1.0
+        }
+        if abs(delta) > 2.4 && yawTurnSign != 0 && (delta >= 0 ? 1.0 : -1.0) != yawTurnSign {
+            delta += (.pi * 2.0) * yawTurnSign
+        } else {
+            yawTurnSign = abs(delta) > 0.6 ? (delta >= 0 ? 1.0 : -1.0) : 0.0
+        }
+        let turnGain = 21.0
+        let accel = turnGain * turnGain * delta - 2.0 * turnGain * yawVelocity
+        yawVelocity = min(17.0, max(-17.0, yawVelocity + accel * dt))
+        yaw = Self.wrapAngle(yaw + yawVelocity * dt)
+    }
+
+    @inline(__always)
+    private func smoothQuintic(_ x: Double) -> Double {
+        let u = min(max(x, 0.0), 1.0)
+        return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+    }
+
+    @inline(__always)
+    private func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+        let u = min(max((x - e0) / (e1 - e0), 0.0), 1.0)
+        return u * u * (3.0 - 2.0 * u)
+    }
+
+    /// Subtle cursor gaze tracking and tail turn follow-through (`MA()` in `controller.js`).
+    private func applyGazeAndInertia(
+        _ pose: inout CatPose,
+        dt: Double,
+        groundPos: (x: Double, z: Double),
+        yawVel: Double
+    ) {
+        let isIdleLike = (currentClip == .idle || (currentClip == .walk && perchState == .walkingToPerch)) && activeOneShot == nil && !isDragging && rollStage == .inactive
+        let targetW: Double = isIdleLike ? 1.0 : ((currentClip == .sit || currentClip == .loading) ? 0.25 : 0.0)
+        gazeWeight += (targetW - gazeWeight) * (1.0 - exp(-dt / 0.09))
+
+        // Tail angular inertia spring (4 substeps matching `controller.js`)
+        let subDt = dt / 4.0
+        let clampedTurn = min(9.0, max(-9.0, yawVel)) * 0.075
+        for _ in 0..<4 {
+            tailTurnLagV += ((clampedTurn - tailTurnLagX) * 210.0 - tailTurnLagV * 13.0) * subDt
+            tailTurnLagX += tailTurnLagV * subDt
+        }
+        let tailLag = 0.75 * tanh(tailTurnLagX / 0.75) * gazeWeight
+        pose.tail.side -= tailLag * 0.6
+        pose.tail.curlSide -= tailLag * 1.5
+
+        // Gentle cursor gaze when not overridden by fascinated tracking
+        if !isFascinatedTracking && gazeWeight > 0.01 {
+            let ptrG = pointerToGroundRig(pointerPosition)
+            let dx = ptrG.x - groundPos.x
+            let dz = ptrG.z - groundPos.z
+            let dist = hypot(dx, dz)
+            var wantYaw = 0.0
+            var wantEx = 0.0
+            var wantEy = 0.0
+            if isIdleLike && dist > 0.5 * CatRigSpec.pawReachRigUnits {
+                let rel = Self.shortestAngleDelta(from: yaw, to: atan2(dx, dz))
+                wantYaw = min(0.85, max(-0.85, rel)) * (abs(rel) > 2.6 ? 0.3 : 1.0)
+                wantEx = min(1.0, max(-1.0, rel * 1.4))
+                wantEy = -min(0.6, max(0.0, (CatRigSpec.pawReachRigUnits - dist) / CatRigSpec.pawReachRigUnits))
+            }
+            let alpha = 1.0 - exp(-dt / 0.055)
+            gazeHeadYaw += (wantYaw * 0.8 - gazeHeadYaw) * alpha
+            gazeEyeX += (wantEx - gazeEyeX) * alpha
+            gazeEyeY += (wantEy - gazeEyeY) * alpha
+
+            pose.head.yaw += gazeHeadYaw * gazeWeight
+            pose.head.roll -= gazeHeadYaw * 0.12 * gazeWeight
+            pose.eyes.lookX = min(1.0, max(-1.0, pose.eyes.lookX + gazeEyeX * gazeWeight))
+            pose.eyes.lookY = min(1.0, max(-1.0, pose.eyes.lookY + gazeEyeY * gazeWeight))
+        }
+    }
+
+    /// World-space IK foot-pinning & procedural alternating paw-stepping (`X()` in `controller.js`).
+    /// Keeps planted feet locked to the floor and lifts each paw in a natural alternating arc
+    /// as the cat pivots around the cursor dot to the upper-right perch or settles to rest.
+    private func applyFootPinning(
+        _ pose: inout CatPose,
+        dt: Double,
+        groundPos: (x: Double, z: Double),
+        groundVel: (x: Double, z: Double),
+        yawVel: Double,
+        isChasing: Bool
+    ) {
+        let jq = pow(CatRigSpec.sinElev, 0.62)
+        let uYaw = yaw + pose.root.yaw
+        let c = cos(uYaw)
+        let s = sin(uYaw)
+        let kx = groundPos.x + pose.root.x
+        let kz = groundPos.z + pose.root.z
+
+        let eligibleClip = (
+            currentClip == .idle ||
+            currentClip == .walk ||
+            currentClip == .run ||
+            currentClip == .sit ||
+            currentClip == .loading
+        ) && activeOneShot == nil && !isDragging && rollStage == .inactive
+        let airborne = pose.root.y > 1.2 || !eligibleClip
+
+        let isSettling = smoothedGroundSpeed < 14.0 && abs(yawVel) < 0.6 && !isChasing && perchState != .walkingToPerch
+        let bodyMotionMag = hypot(groundVel.x, groundVel.z * jq) + abs(yawVel) * 20.0
+        let baseStepDur = min(0.17, max(0.09, 0.17 - bodyMotionMag * 2e-4))
+
+        func legValue(_ id: FootID, in p: CatPose) -> CatPose.LegTarget {
+            switch id {
+            case .fl: return p.legFL
+            case .fr: return p.legFR
+            case .bl: return p.legBL
+            case .br: return p.legBR
+            }
+        }
+
+        func setLegValue(_ id: FootID, _ value: CatPose.LegTarget, in p: inout CatPose) {
+            switch id {
+            case .fl: p.legFL = value
+            case .fr: p.legFR = value
+            case .bl: p.legBL = value
+            case .br: p.legBR = value
+            }
+        }
+
+        var inAirCount = 0
+        for f in feet where f?.step != nil { inAirCount += 1 }
+
+        var candidates: [(err: Double, id: FootID)] = []
+        candidates.reserveCapacity(4)
+
+        for id in FootID.allCases {
+            let leg = legValue(id, in: pose)
+            let bx = kx + leg.x * c + leg.z * s
+            let bz = kz - leg.x * s + leg.z * c
+
+            var track = feet[id.rawValue] ?? FootTrack(x: bx, z: bz, y: leg.y)
+            track.bx = bx
+            track.bz = bz
+            track.curl = leg.curl
+
+            if airborne || leg.y > 0.9 {
+                track.step = nil
+                track.down = false
+                let decay = exp(-dt / (airborne ? 0.05 : 0.04))
+                track.rx *= decay
+                track.rz *= decay
+                track.h *= decay
+            } else if var step = track.step {
+                step.u = min(1.0, step.u + dt / step.dur)
+                let sq = smoothstep(0.0, 1.0, step.u)
+                let retargetW = step.targetX == nil ? 1.0 : (1.0 - smoothstep(0.35, 0.70, step.u))
+                let leadX = bx + min(14.0, max(-14.0, groundVel.x * step.dur * 0.6))
+                let leadZ = bz + min(14.0, max(-14.0, groundVel.z * step.dur * 0.6))
+                step.targetX = (retargetW >= 1.0) ? leadX : (step.targetX! + (leadX - step.targetX!) * retargetW)
+                step.targetZ = (retargetW >= 1.0) ? leadZ : (step.targetZ! + (leadZ - step.targetZ!) * retargetW)
+                let curX = step.startX + (step.targetX! - step.startX) * sq
+                let curZ = step.startZ + (step.targetZ! - step.startZ) * sq
+                track.rx = curX - bx
+                track.rz = curZ - bz
+                let arc = sin(.pi * step.u)
+                track.h = step.liftHeight * arc
+                track.curl = max(track.curl, 0.5 * arc)
+                if step.u >= 1.0 {
+                    track.step = nil
+                    track.down = true
+                    track.h = 0
+                } else {
+                    track.step = step
+                }
+            } else {
+                if track.down {
+                    track.rx = track.x - bx
+                    track.rz = track.z - bz
+                } else {
+                    track.down = true
+                }
+                track.h *= exp(-dt / 0.03)
+                let err = hypot(track.rx, track.rz * jq)
+                candidates.append((err, id))
+            }
+            feet[id.rawValue] = track
+        }
+
+        // Largest-error feet step first, alternating pairs (`FL/FR` & `BL/BR`) with at most 2 paws lifted
+        candidates.sort { $0.err > $1.err }
+        let stepThresh: Double = isSettling ? 2.2 : 9.0
+        let stepMax: Double = 17.0 * (currentClip == .run ? 1.4 : 1.0)
+        for cand in candidates {
+            guard var track = feet[cand.id.rawValue] else { continue }
+            let pairStepping = feet[cand.id.pair.rawValue]?.step != nil
+            if cand.err > stepMax || (cand.err > stepThresh && inAirCount < 2 && !pairStepping) {
+                track.step = FootStep(
+                    u: 0,
+                    dur: cand.err > stepMax ? baseStepDur * 0.75 : baseStepDur,
+                    startX: track.x,
+                    startZ: track.z,
+                    targetX: nil,
+                    targetZ: nil,
+                    liftHeight: min(9.0, max(3.0, 3.0 + cand.err * 0.35))
+                )
+                feet[cand.id.rawValue] = track
+                inAirCount += 1
+            }
+        }
+
+        // Write pinned/stepping world-space paw positions back into cat-local leg targets
+        for id in FootID.allCases {
+            guard var track = feet[id.rawValue] else { continue }
+            var leg = legValue(id, in: pose)
+            let wx = track.bx + track.rx
+            let wz = track.bz + track.rz
+            track.x = wx
+            track.z = wz
+            track.y = leg.y + track.h
+            feet[id.rawValue] = track
+
+            let vx = wx - kx
+            let vz = wz - kz
+            leg.x = vx * c - vz * s
+            leg.z = vx * s + vz * c
+            leg.y = track.y
+            leg.curl = track.curl
+            setLegValue(id, leg, in: &pose)
         }
     }
 

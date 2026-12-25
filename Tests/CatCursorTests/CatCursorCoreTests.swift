@@ -321,6 +321,65 @@ final class CatCursorCoreTests: XCTestCase {
         }
     }
 
+    func testMotionToStillWalksStepByStepAroundDotWithoutTeleporting() {
+        let stopPoint = CGPoint(x: 500, y: 400)
+        let startPoint = CGPoint(x: 320, y: 400) // Moving left -> right, so cat stops to the LEFT of the dot!
+        let sm = CatStateMachine(initialPosition: startPoint, pixelsPerUnit: 46.0)
+        let dt = 1.0 / 60.0
+
+        // Move steadily to stopPoint
+        for i in 1...18 {
+            let t = CGFloat(i) / 18.0
+            sm.updatePointer(
+                CGPoint(x: startPoint.x + (stopPoint.x - startPoint.x) * t, y: stopPoint.y),
+                followMode: .onPointer,
+                pixelsPerUnit: 46.0
+            )
+            _ = sm.tick(dt: dt)
+        }
+
+        // Wait for elastic chase to finish arriving near the dot
+        for _ in 0..<20 {
+            _ = sm.tick(dt: dt)
+        }
+
+        // Now observe 2.6 seconds of motion-to-still transition (dwell -> step-by-step orbit -> settle -> sit)
+        var prevPos = sm.position
+        var maxFrameJump = 0.0
+        var pawLiftFrames = 0
+        var sawOrbitWalk = false
+        var sawSitAfterSettle = false
+        var stepTransitions = 0
+        var prevAnyPawLifted = false
+
+        for _ in 0..<156 {
+            let snap = sm.tick(dt: dt)
+            let frameJump = hypot(Double(snap.position.x - prevPos.x), Double(snap.position.y - prevPos.y))
+            maxFrameJump = max(maxFrameJump, frameJump)
+            prevPos = snap.position
+
+            let anyPawLifted = snap.pose.legFL.y > 1.5 || snap.pose.legFR.y > 1.5
+                || snap.pose.legBL.y > 1.5 || snap.pose.legBR.y > 1.5
+            if snap.clip == .walk && !sm.isSettledAtCanonicalPerch {
+                sawOrbitWalk = true
+                if anyPawLifted { pawLiftFrames += 1 }
+                if anyPawLifted && !prevAnyPawLifted { stepTransitions += 1 }
+            }
+            prevAnyPawLifted = anyPawLifted
+
+            if sm.isSettledAtCanonicalPerch && snap.clip == .sit {
+                sawSitAfterSettle = true
+            }
+        }
+
+        XCTAssertTrue(sawOrbitWalk, "Cat should enter step-by-step walk-around when stopped off-perch")
+        XCTAssertLessThan(maxFrameJump, 4.0, "Cat must glide step-by-step around the dot with zero teleporting (maxFrameJump=\(maxFrameJump))")
+        XCTAssertGreaterThanOrEqual(pawLiftFrames, 15, "Paws must visibly lift and step during walk-around")
+        XCTAssertGreaterThanOrEqual(stepTransitions, 2, "Multiple distinct paw steps should occur during orbit")
+        XCTAssertTrue(sm.isSettledAtCanonicalPerch, "Cat should settle at canonical upper-right perch")
+        XCTAssertTrue(sawSitAfterSettle, "Cat should smoothly sit down after arriving at upper-right perch")
+    }
+
     func testLeftRightTeasingLocksPlantedHeadTrackingAndPouncesOnStop() {
         let sm = CatStateMachine(initialPosition: CGPoint(x: 400, y: 300))
         var enteredTracking = false

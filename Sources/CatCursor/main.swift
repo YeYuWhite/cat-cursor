@@ -20,6 +20,10 @@ private func handleUtilityFlagsIfPresent() -> Bool {
         exportVisualQASheet(to: args[idx + 1])
         return true
     }
+    if let idx = args.firstIndex(of: "--render-settle-strip"), idx + 1 < args.count {
+        exportSettleTransitionStrip(to: args[idx + 1])
+        return true
+    }
     if args.contains("--verify-audio") {
         let engine = SoundEngine()
         let loaded = engine.loadedAssetCount
@@ -212,6 +216,91 @@ private func exportVisualQASheet(to path: String) {
             ctx.strokeEllipse(in: dot)
             ctx.restoreGState()
         }
+    }
+
+    guard let cgImg = ctx.makeImage() else { exit(1) }
+    writePNG(image: cgImg, to: path)
+}
+
+private func exportSettleTransitionStrip(to path: String) {
+    // 4x4 grid (16 frames spanning 0.0s .. 2.4s after cursor stops moving left -> right)
+    let cols = 4
+    let rows = 4
+    let cell = 200
+    let width = cols * cell
+    let height = rows * cell
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { exit(1) }
+
+    ctx.setFillColor(CGColor(srgbRed: 0.918, green: 0.918, blue: 0.918, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let stopPoint = CGPoint(x: 500, y: 400)
+    let startPoint = CGPoint(x: 320, y: 400)
+    let ppu = 46.0
+    let dt = 1.0 / 60.0
+    let sm = CatStateMachine(initialPosition: startPoint, pixelsPerUnit: ppu)
+
+    for i in 1...18 {
+        let t = CGFloat(i) / 18.0
+        sm.updatePointer(CGPoint(x: startPoint.x + (stopPoint.x - startPoint.x) * t, y: stopPoint.y), followMode: .onPointer, pixelsPerUnit: ppu)
+        _ = sm.tick(dt: dt)
+    }
+    // Wait until cat reaches near stopPoint
+    for _ in 0..<18 { _ = sm.tick(dt: dt) }
+
+    // Capture 16 frames spaced by 9 ticks (0.15s each -> 0.00s .. 2.25s)
+    var frames: [CatFrameSnapshot] = []
+    for f in 0..<16 {
+        var snap = sm.tick(dt: dt)
+        if f > 0 {
+            for _ in 1..<9 { snap = sm.tick(dt: dt) }
+        }
+        frames.append(snap)
+    }
+
+    for (idx, snap) in frames.enumerated() {
+        let col = idx % cols
+        let row = rows - 1 - (idx / cols)
+        let card = CGRect(x: col * cell, y: row * cell, width: cell, height: cell).insetBy(dx: 8, dy: 8)
+        ctx.setFillColor(CGColor(srgbRed: 0.965, green: 0.965, blue: 0.953, alpha: 1.0))
+        ctx.addPath(CGPath(roundedRect: card, cornerWidth: 16, cornerHeight: 16, transform: nil))
+        ctx.fillPath()
+
+        // Pin cursor dot at card center - (0, 22) so cat orbits visually around the fixed dot!
+        let dotPt = CGPoint(x: card.midX, y: card.midY - 18)
+        let catOffsetX = snap.position.x - stopPoint.x
+        let catOffsetY = snap.position.y - stopPoint.y
+        let catCenter = CGPoint(x: dotPt.x + catOffsetX, y: dotPt.y + catOffsetY)
+        let catRect = CGRect(x: catCenter.x - 100, y: catCenter.y - 100, width: 200, height: 200)
+
+        // Draw fixed cursor dot
+        ctx.saveGState()
+        let r: CGFloat = 5.0
+        let dotRect = CGRect(x: dotPt.x - r, y: dotPt.y - r, width: r * 2, height: r * 2)
+        ctx.setFillColor(CGColor(srgbRed: 0.02, green: 0.02, blue: 0.02, alpha: 0.96))
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98))
+        ctx.setLineWidth(2.4)
+        ctx.fillEllipse(in: dotRect)
+        ctx.strokeEllipse(in: dotRect)
+        ctx.restoreGState()
+
+        CatRenderer.draw(
+            in: ctx,
+            rect: catRect,
+            pose: snap.pose,
+            yaw: snap.yaw,
+            pixelsPerUnit: ppu,
+            options: CatRenderer.RenderOptions(coat: .black, showBones: false, showShadow: true)
+        )
     }
 
     guard let cgImg = ctx.makeImage() else { exit(1) }
