@@ -20,6 +20,7 @@ pub struct Options {
     pub hotkey: bool,
     pub fps: u32,
     pub above_menus: bool,
+    pub soft: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -39,6 +40,7 @@ impl Default for Options {
             hotkey: false,
             fps: 0,
             above_menus: true,
+            soft: true,
         }
     }
 }
@@ -50,51 +52,108 @@ impl Options {
         )
     }
     pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+    fn parse(s: &str) -> Self {
         let mut o = Self::default();
-        if let Some(s) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            for line in s.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let b = v == "true";
-                    match k {
-                        "enabled" => o.enabled = b,
-                        "coat" => o.coat = v.parse::<usize>().unwrap_or(0).min(4),
-                        "size" => {
-                            o.size = v
-                                .parse::<f32>()
-                                .ok()
-                                .filter(|x| x.is_finite())
-                                .unwrap_or(1.)
-                                .clamp(0.6, 1.6)
+        for line in s.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                let k = key.trim();
+                let v = value.trim();
+                let b = if v.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if v.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                };
+                match k {
+                    "enabled" => o.enabled = b.unwrap_or(o.enabled),
+                    "coat" => {
+                        if let Ok(v) = v.parse::<usize>() {
+                            o.coat = v.min(COAT_COUNT - 1)
                         }
-                        "companion" => o.companion = b,
-                        "dot" => o.dot = v.parse::<u8>().unwrap_or(1).min(2),
-                        "sound" => o.sound = b,
-                        "volume" => o.volume = v.parse::<u8>().unwrap_or(65).min(100),
-                        "scroll" => o.scroll = b,
-                        "shake" => o.shake = b,
-                        "nap" => o.nap = b,
-                        "volume_reaction" => o.vol_react = b,
-                        "bones" => o.bones = b,
-                        "hotkey" => o.hotkey = b,
-                        "fps" => {
-                            o.fps = v
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|v| *v == 0 || (30..=300).contains(v))
-                                .unwrap_or(0)
-                        }
-                        "above_menus" => o.above_menus = b,
-                        _ => (),
                     }
+                    "size" => {
+                        if let Ok(n) = v.parse::<f32>() {
+                            if n.is_finite() {
+                                o.size = n.clamp(0.6, 1.6);
+                            }
+                        }
+                    }
+                    "companion" => o.companion = b.unwrap_or(o.companion),
+                    "dot" => {
+                        if let Ok(n) = v.parse::<u8>() {
+                            o.dot = n.min(2)
+                        }
+                    }
+                    "sound" => o.sound = b.unwrap_or(o.sound),
+                    "volume" => {
+                        if let Ok(n) = v.parse::<u8>() {
+                            o.volume = n.min(100)
+                        }
+                    }
+                    "scroll" => o.scroll = b.unwrap_or(o.scroll),
+                    "shake" => o.shake = b.unwrap_or(o.shake),
+                    "nap" => o.nap = b.unwrap_or(o.nap),
+                    "volume_reaction" => o.vol_react = b.unwrap_or(o.vol_react),
+                    "bones" => o.bones = b.unwrap_or(o.bones),
+                    "hotkey" => o.hotkey = b.unwrap_or(o.hotkey),
+                    "above_menus" => o.above_menus = b.unwrap_or(o.above_menus),
+                    "soft" => o.soft = b.unwrap_or(o.soft),
+                    "fps" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n == 0 || (30..=300).contains(&n) {
+                                o.fps = n
+                            }
+                        }
+                    }
+                    _ => (),
                 }
             }
         }
         o
     }
+    pub fn restore_interactions(&mut self) {
+        self.sound = true;
+        self.vol_react = true;
+        self.shake = true;
+        self.scroll = true;
+        self.nap = true;
+        if self.volume == 0 {
+            self.volume = 65;
+        }
+    }
+    pub fn active_interactions(&self) -> usize {
+        [
+            self.sound,
+            self.vol_react,
+            self.shake,
+            self.scroll,
+            self.nap,
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+    }
+    fn serialize(&self) -> String {
+        format!("enabled={}\ncoat={}\nsize={}\ncompanion={}\ndot={}\nsound={}\nvolume={}\nscroll={}\nshake={}\nnap={}\nvolume_reaction={}\nbones={}\nhotkey={}\nfps={}\nabove_menus={}\nsoft={}\n",self.enabled,self.coat,self.size,self.companion,self.dot,self.sound,self.volume,self.scroll,self.shake,self.nap,self.vol_react,self.bones,self.hotkey,self.fps,self.above_menus,self.soft)
+    }
     pub fn save(&self) {
         if let Some(p) = Self::path() {
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _=std::fs::write(p,format!("enabled={}\ncoat={}\nsize={}\ncompanion={}\ndot={}\nsound={}\nvolume={}\nscroll={}\nshake={}\nnap={}\nvolume_reaction={}\nbones={}\nhotkey={}\nfps={}\nabove_menus={}\n",self.enabled,self.coat,self.size,self.companion,self.dot,self.sound,self.volume,self.scroll,self.shake,self.nap,self.vol_react,self.bones,self.hotkey,self.fps,self.above_menus));
+            let Some(dir) = p.parent() else { return };
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
+            }
+            let temp = dir.join(format!("settings-{}.tmp", std::process::id()));
+            if std::fs::write(&temp, self.serialize()).is_ok() {
+                if std::fs::rename(&temp, &p).is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+            }
         }
     }
 }
@@ -125,6 +184,7 @@ pub struct Brain {
     pounce: bool,
     turn_bank: f32,
     volume_cooldown: f32,
+    meow_yaw: f32,
     pub audio_pitch: f32,
     roll: f32,
     roll_angle: f32,
@@ -168,6 +228,7 @@ impl Brain {
             pounce: false,
             turn_bank: 0.,
             volume_cooldown: 0.,
+            meow_yaw: REST,
             audio_pitch: 1.,
             roll: 0.,
             roll_angle: 0.,
@@ -205,6 +266,17 @@ impl Brain {
         self.change(c);
         self.t = 0.;
         self.audio_pitch = 1.;
+        if c == 15 {
+            self.meow_yaw = if self.yaw.abs() > 1.7 {
+                if self.yaw >= 0. {
+                    0.45
+                } else {
+                    -0.45
+                }
+            } else {
+                self.yaw
+            };
+        }
         self.lock = DUR[c];
         self.idle = 0.;
         self.audio = match c {
@@ -255,6 +327,16 @@ impl Brain {
         } else {
             0.82 + 0.46 * v.clamp(0., 1.)
         };
+    }
+    pub fn is_fascinated(&self) -> bool {
+        self.fascinated
+    }
+    pub fn reset_motion_at(&mut self, x: f32, y: f32) {
+        self.px = x;
+        self.py = y;
+        self.anchor = (x, y);
+        self.motion.reset();
+        self.idle = 0.;
     }
     pub fn is_pressing(&self) -> bool {
         self.press.is_some()
@@ -423,11 +505,7 @@ impl Brain {
                 -0.35
             }
         } else if self.lock > 0. && self.clip == 15 {
-            if self.yaw > 0. {
-                0.45
-            } else {
-                -0.45
-            }
+            self.meow_yaw
         } else if self.lock > 0. && matches!(self.clip, 12 | 13 | 7) {
             self.yaw
         } else if dist > 2. && self.idle < 0.7 {
@@ -699,5 +777,26 @@ mod tests {
         b.wheel(120);
         b.update(0.02, 150., 0., Options::default());
         assert_eq!(b.clip, 16)
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    #[test]
+    fn preserve_intent_and_recover_explicitly() {
+        let prior="enabled=true\r\ncoat=0\r\nsize=0.9\r\ncompanion=true\r\nsound=false\r\nscroll=false\r\nshake=false\r\nnap=false\r\nvolume_reaction=false\r\n";
+        let mut o = Options::parse(prior);
+        assert_eq!(o.active_interactions(), 0);
+        assert!(o.soft && o.enabled && o.companion);
+        assert_eq!(Options::parse(&o.serialize()).active_interactions(), 0);
+        o.restore_interactions();
+        assert_eq!(o.active_interactions(), 5);
+        assert!(o.companion && (o.size - 0.9).abs() < 0.001);
+        assert_eq!(
+            Options::parse("sound=damaged\r\nshake= TRUE \r\n").active_interactions(),
+            5
+        );
+        assert_eq!(Options::parse("coat=5\n").coat, 5);
     }
 }

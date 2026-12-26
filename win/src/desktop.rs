@@ -129,6 +129,24 @@ unsafe fn overlay(name: &str) -> HWND {
     )
 }
 const TRAY: u32 = WM_APP + 21;
+struct Demo {
+    clip: usize,
+    anchor: POINT,
+    end: Instant,
+}
+struct Diagnostic {
+    begin: Instant,
+    buttons: [u64; 7],
+    movement: u64,
+    gesture: [u64; 3],
+    manual: u64,
+    frames: u64,
+    meow: u64,
+    previous: Option<(i32, i32)>,
+    before_audio: [u64; 3],
+    prev_clip: usize,
+    prev_tease: bool,
+}
 pub struct App {
     pub h: HWND,
     pub dot: HWND,
@@ -150,6 +168,8 @@ pub struct App {
     last_fg: HWND,
     right_at: Option<Instant>,
     button_counts: [u64; 7],
+    qa_actions: [u64; 4],
+    qa_tease: bool,
     input_ready: bool,
     hook: Option<MouseHook>,
     last_memory: Instant,
@@ -159,6 +179,10 @@ pub struct App {
     pub inspect: Inspector,
     pub panel: Panel,
     sandbox_hidden: bool,
+    demo: Option<Demo>,
+    over_panel: bool,
+    diagnostic: Option<Diagnostic>,
+    diag_result: Option<String>,
     bench: String,
     start: Instant,
     secs: f32,
@@ -171,6 +195,7 @@ pub struct App {
     raw_ok: bool,
     pub testing: bool,
     pub qa_instance: bool,
+    qa_panel_hover: bool,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 pub unsafe fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -292,6 +317,9 @@ impl App {
         if self.testing {
             self.button_counts[(kind - 1) as usize] += 1;
         }
+        if let Some(q) = &mut self.diagnostic {
+            q.buttons[(kind - 1) as usize] += 1;
+        }
         match kind {
             1 => self.b.click(8, p.x as f32, p.y as f32),
             2 => self.b.release(),
@@ -318,7 +346,105 @@ impl App {
             self.sound.cue(c, self.o, pitch)
         }
     }
+    pub fn demo_clip(&self) -> Option<usize> {
+        self.demo.as_ref().map(|d| d.clip)
+    }
+    pub fn diag_label(&self) -> String {
+        if let Some(d) = &self.diagnostic {
+            format!(
+                "诊断中 · 剩余{}秒",
+                20u64.saturating_sub(d.begin.elapsed().as_secs())
+            )
+        } else if self.diag_result.is_some() {
+            "诊断已完成 · 右键查看结果".into()
+        } else {
+            "诊断不记录位置或内容".into()
+        }
+    }
+    unsafe fn start_diag(&mut self) {
+        if self.diagnostic.is_some() {
+            return;
+        }
+        if !self.o.enabled {
+            error("请先继续桌宠，再开始诊断。");
+            return;
+        }
+        let msg="接下来20秒，请在普通软件中左右键点击、轻揉/快甩鼠标并自行调整一次系统主音量。仅保存猫咪收到的事件数量、动作触发、音效播放成功数及时间；不记录坐标、应用名称、键盘、音量具体数或屏幕内容。诊断不改变任何系统设置。是否开始？";
+        if MessageBoxW(
+            self.panel.h,
+            wide(msg).as_ptr(),
+            wide("Cat Cursor · 本地短时诊断").as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION,
+        ) != IDYES
+        {
+            return;
+        }
+        self.diag_result = None;
+        self.diagnostic = Some(Diagnostic {
+            begin: Instant::now(),
+            buttons: [0; 7],
+            movement: 0,
+            gesture: [0; 3],
+            manual: 0,
+            frames: 0,
+            meow: 0,
+            previous: None,
+            before_audio: self.sound.counts(),
+            prev_clip: self.b.clip,
+            prev_tease: self.b.is_fascinated(),
+        });
+        if self.panel.visible() {
+            ShowWindow(self.panel.h, SW_HIDE);
+        }
+    }
+    unsafe fn finish_diag(&mut self) {
+        let Some(d) = self.diagnostic.take() else {
+            return;
+        };
+        let a = self.sound.counts();
+        let elapsed = d.begin.elapsed().as_secs_f32();
+        let data=format!("{{\"seconds\":{elapsed:.1},\"button_edges\":{:?},\"moving_samples\":{},\"purr_spin_tease\":{:?},\"manual_previews\":{},\"volume_changes_seen\":{},\"meow_actions\":{},\"audio_attempts\":{},\"playback_api_ok\":{},\"frames_submitted\":{}}}",d.buttons,d.movement,d.gesture,d.manual,a[0].saturating_sub(d.before_audio[0]),d.meow,a[1].saturating_sub(d.before_audio[1]),a[2].saturating_sub(d.before_audio[2]),d.frames);
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::PathBuf::from(dir).join("CatCursorRust");
+            let _ = std::fs::create_dir_all(&path);
+            let _ = std::fs::write(path.join("diagnostic.json"), &data);
+        }
+        self.diag_result = Some(data);
+        if self.panel.visible() {
+            InvalidateRect(self.panel.h, null(), 0);
+        }
+    }
+    unsafe fn start_demo(&mut self, clip: usize) {
+        if clip >= 17 {
+            return;
+        }
+        let scale = self.o.size * GetDpiForWindow(self.h).max(96) as f32 / 96.;
+        let anchor = self.panel.outside_anchor(scale).unwrap_or_else(|| pt());
+        self.b = Brain::new(anchor.x as f32, anchor.y as f32);
+        self.b.dpi_scale = GetDpiForWindow(self.h).max(96) as f32 / 96.;
+        self.b.force(clip);
+        self.demo = Some(Demo {
+            clip,
+            anchor,
+            end: Instant::now() + Duration::from_secs_f32(DUR[clip] + 0.22),
+        });
+        if let Some(q) = &mut self.diagnostic {
+            q.manual += 1;
+        }
+        self.sandbox_hidden = false;
+        ShowWindow(self.h, SW_SHOWNOACTIVATE);
+        self.dprev = (-99999, -99999, 255);
+        self.last = Instant::now();
+        self.clock.schedule(Duration::from_millis(1), self.last);
+        if self.panel.visible() {
+            InvalidateRect(self.panel.h, null(), 0);
+        }
+    }
     pub unsafe fn show(&mut self) {
+        self.demo = None;
+        if !self.o.enabled {
+            self.finish_diag();
+        }
         if self.o.enabled {
             ShowWindow(self.h, SW_SHOWNOACTIVATE);
             self.last = Instant::now();
@@ -344,16 +470,87 @@ impl App {
             PostQuitMessage(0);
             return;
         }
-        if self.o.enabled {
-            let mut p = pt();
+        if self
+            .diagnostic
+            .as_ref()
+            .is_some_and(|d| now - d.begin >= Duration::from_secs(20))
+        {
+            self.finish_diag();
+        }
+        if self.demo.as_ref().is_some_and(|d| now >= d.end) {
+            self.demo = None;
+            let real = pt();
+            self.b.reset_motion_at(real.x as f32, real.y as f32);
+            self.sound.stop();
+            if self.panel.visible() {
+                InvalidateRect(self.panel.h, null(), 0);
+            }
+            if !self.o.enabled {
+                ShowWindow(self.h, SW_HIDE);
+                ShowWindow(self.dot, SW_HIDE);
+                self.clock.cancel();
+                return;
+            }
+        }
+        if self.o.enabled || self.demo.is_some() {
+            let actual = if self.qa_panel_hover && self.panel.visible() {
+                let mut r: RECT = zeroed();
+                GetWindowRect(self.panel.h, &mut r);
+                POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                }
+            } else {
+                pt()
+            };
+            let mut p = actual;
             if matches!(self.bench.as_str(), "idle" | "events" | "sleep") {
                 p = POINT { x: 240, y: 240 }
+            } else if matches!(
+                self.bench.as_str(),
+                "purr-path" | "spin-path" | "tease-path"
+            ) {
+                let dpi = GetDpiForWindow(self.h).max(96) as f32 / 96.;
+                let (amp, freq) = match self.bench.as_str() {
+                    "purr-path" => (28., 7.),
+                    "spin-path" => (100., 10.),
+                    _ => (65., 2.8),
+                };
+                let t = time.min(1.0);
+                p = POINT {
+                    x: 320 + ((t * freq * std::f32::consts::TAU).sin() * amp * dpi) as i32,
+                    y: 240,
+                };
+            } else if self.bench == "volume-path" {
+                p = POINT { x: 320, y: 240 };
+                if time > 0.3 && self.frames < 80 && self.b.clip != 15 {
+                    self.b.volume(0.75, false);
+                }
             } else if self.bench == "active" {
                 p = POINT {
                     x: 300 + (120. * (time * 3.).cos()) as i32,
                     y: 220 + (70. * (time * 2.).sin()) as i32,
                 }
             }
+            if let Some(d) = &mut self.diagnostic {
+                let pos = (actual.x, actual.y);
+                if d.previous.replace(pos).is_some_and(|a| a != pos) {
+                    d.movement += 1;
+                }
+            }
+            let over = self.panel.visible() && WindowFromPoint(actual) == self.panel.h;
+            let scale = self.o.size * GetDpiForWindow(self.h).max(96) as f32 / 96.;
+            if let Some(d) = &self.demo {
+                p = d.anchor;
+            } else if over {
+                if let Some(a) = self.panel.outside_anchor(scale) {
+                    p = a;
+                }
+            }
+            if over != self.over_panel && self.demo.is_none() {
+                self.b.reset_motion_at(p.x as f32, p.y as f32);
+            }
+            self.over_panel = over;
             let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
             if monitor != self.monitor || now - self.refresh_poll > Duration::from_secs(2) {
                 (self.monitor, self.screen_hz) = refresh_at(p);
@@ -364,14 +561,53 @@ impl App {
                 self.b.release();
             }
             self.b.dpi_scale = GetDpiForWindow(self.h).max(96) as f32 / 96.;
-            self.b.update(dt, p.x as f32, p.y as f32, self.o);
-            let in_sandbox = (!self.panel.h.is_null()
-                && IsWindowVisible(self.panel.h) != 0
-                && WindowFromPoint(p) == self.panel.h)
-                || self.inspect.playground()
-                    && !self.inspect.h.is_null()
-                    && IsWindowVisible(self.inspect.h) != 0
-                    && WindowFromPoint(p) == self.inspect.h;
+            let mut o = self.o;
+            if over || self.demo.is_some() {
+                o.companion = false;
+                o.shake = false;
+            }
+            self.b.update(dt, p.x as f32, p.y as f32, o);
+            if self.testing {
+                if self.b.clip != self.oldclip {
+                    match self.b.clip {
+                        13 => self.qa_actions[0] += 1,
+                        12 => self.qa_actions[1] += 1,
+                        15 => self.qa_actions[3] += 1,
+                        _ => (),
+                    }
+                }
+                let f = self.b.is_fascinated();
+                if f && !self.qa_tease {
+                    self.qa_actions[2] += 1;
+                }
+                self.qa_tease = f;
+            }
+            if let Some(q) = &mut self.diagnostic {
+                let c = self.b.clip;
+                let f = self.b.is_fascinated();
+                if c != q.prev_clip {
+                    if c == 13 {
+                        q.gesture[0] += 1;
+                    }
+                    if c == 12 {
+                        q.gesture[1] += 1;
+                    }
+                    if c == 15 {
+                        q.meow += 1;
+                    }
+                }
+                if f && !q.prev_tease {
+                    q.gesture[2] += 1;
+                }
+                q.prev_clip = c;
+                q.prev_tease = f;
+            }
+            // Only playground owns its own live cat. A simple settings hover must never hide the desktop cat.
+            let in_sandbox = self.demo.is_none()
+                && self.inspect.playground()
+                && !self.inspect.h.is_null()
+                && IsWindowVisible(self.inspect.h) != 0
+                && WindowFromPoint(actual) == self.inspect.h;
             if in_sandbox {
                 if !self.sandbox_hidden {
                     ShowWindow(self.h, SW_HIDE);
@@ -413,16 +649,28 @@ impl App {
                 }
             }
             let n = self.image.n;
-            self.image
-                .draw(&self.b.pose, self.b.yaw, self.o.coat, self.o.bones, s);
+            self.image.draw_style(
+                &self.b.pose,
+                self.b.yaw,
+                self.o.coat,
+                self.o.bones,
+                s,
+                self.o.soft,
+            );
             let anchor = project(V(0., 0., 41.8).yaw(self.b.yaw));
             let x = (self.b.x - (n as f32 * 0.5 + anchor.0 * s)).round() as i32;
             let y = (self.b.y - (n as f32 * 0.5 + 33.6 * s + anchor.1 * s)).round() as i32;
             self.frames += 1;
             if self.surf.present(self.h, &self.image.px, x, y) {
-                self.ok_frames += 1
+                self.ok_frames += 1;
+                if let Some(q) = &mut self.diagnostic {
+                    q.frames += 1;
+                }
             }
-            if (p.x, p.y, self.o.dot) != self.dprev {
+            if over || self.demo.is_some() {
+                ShowWindow(self.dot, SW_HIDE);
+                self.dprev = (-99999, -99999, 255);
+            } else if (p.x, p.y, self.o.dot) != self.dprev {
                 let old_style = self.dprev.2;
                 self.dprev = (p.x, p.y, self.o.dot);
                 if self.o.dot == 0 {
@@ -522,6 +770,7 @@ impl App {
         };
         r.pop();
         r.push_str(&self.perf.summary());
+        r.push_str(&format!(",\"qa_actions\":{:?}", self.qa_actions));
         r.push_str(&format!(",\"target_hz\":{},\"monitor_hz\":{},\"high_res_timer\":{},\"hook_ready\":{},\"input_ready\":{},\"button_counts\":{:?}",self.active_hz(),self.screen_hz,self.clock.high_res,self.hook.is_some(),self.input_ready,self.button_counts));
         r.push_str(&format!(
             ",\"opaque_pixel_click_through\":{},\"ending_action\":{}{}",
@@ -565,7 +814,7 @@ impl App {
                 PostQuitMessage(0);
                 return;
             }
-            10..=14 => self.o.coat = (id - 10) as usize,
+            10..=17 => self.o.coat = (id - 10) as usize,
             20..=30 => self.o.size = 0.6 + (id - 20) as f32 / 10.,
             40 => self.o.companion = !self.o.companion,
             41..=43 => self.o.dot = (id - 41) as u8,
@@ -597,13 +846,30 @@ impl App {
             80 => self.o.above_menus = !self.o.above_menus,
             81 => self.o.companion = false,
             82 => self.o.companion = true,
-            83 => self.o.coat = (self.o.coat + 1) % 5,
-            100..=116 => {
-                if self.o.enabled {
-                    self.b.force((id - 100) as usize);
-                    self.clock
-                        .schedule(Duration::from_millis(1), Instant::now())
+            83 => self.o.coat = (self.o.coat + 1) % COAT_COUNT,
+            84 => self.o.restore_interactions(),
+            86 => {
+                self.start_diag();
+                return;
+            }
+            87 => self.o.soft = true,
+            88 => self.o.soft = false,
+            89 => {
+                if let Some(s) = &self.diag_result {
+                    MessageBoxW(
+                        self.panel.h,
+                        wide(s).as_ptr(),
+                        wide("Cat Cursor · 本地诊断结果（无坐标/内容）").as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                } else {
+                    error("暂无本轮诊断，请先点击20秒诊断。");
                 }
+                return;
+            }
+            100..=116 => {
+                self.start_demo((id - 100) as usize);
+                return;
             }
             _ => return,
         };
@@ -660,6 +926,9 @@ impl App {
             row(fr, 71 + i as u32, &format!("{hz} FPS"), self.o.fps == *hz);
         }
         row(m, 80, "菜单上方显示（点击仍穿透）", self.o.above_menus);
+        let style = sub(m, "外观风格");
+        row(style, 87, "柔和立体", self.o.soft);
+        row(style, 88, "经典贴纸", !self.o.soft);
         let size = sub(m, "大小");
         for i in 0..=10 {
             row(
@@ -699,6 +968,9 @@ impl App {
                 self.o.volume as u32 == i * 20,
             )
         }
+        row(m, 84, "恢复默认互动", false);
+        row(m, 86, "开始20秒诊断（仅计数）", false);
+        row(m, 89, "查看本次诊断结果", false);
         row(m, 3, "退出 Cat Cursor", false);
         let p = pt();
         SetForegroundWindow(self.h);
@@ -725,6 +997,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_TIMER => {
             // Only high-resolution private kernel wait drives the overlay.
             return 0;
+        }
+        // QA-only state inspection for the test process; returns only action and successful submissions.
+        x if x == WM_APP + 61 => {
+            return with(|a| {
+                if a.qa_instance {
+                    (((a.b.clip + 1) as u64) << 32 | (a.ok_frames & 0xffff_ffff)) as isize
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0)
         }
         mouse::EVENT => {
             let kind = (wp as u32) & 0xffff;
@@ -775,7 +1058,19 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
     };
     let bench = arg("--bench-live");
     if !bench.is_empty()
-        && !["idle", "active", "pause", "smoke", "events", "sleep"].contains(&bench.as_str())
+        && ![
+            "idle",
+            "active",
+            "pause",
+            "smoke",
+            "events",
+            "sleep",
+            "purr-path",
+            "spin-path",
+            "tease-path",
+            "volume-path",
+        ]
+        .contains(&bench.as_str())
     {
         return Err("无效测试模式".into());
     }
@@ -843,7 +1138,11 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
     };
     if testing {
         o.sound = false;
-        o.coat = arg("--coat").parse::<usize>().unwrap_or(0).min(4);
+        o.coat = arg("--coat")
+            .parse::<usize>()
+            .unwrap_or(0)
+            .min(COAT_COUNT - 1);
+        o.soft = arg("--style") != "classic";
         o.enabled = bench != "pause";
         o.fps = arg("--fps")
             .parse::<u32>()
@@ -891,6 +1190,8 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         last_fg: null_mut(),
         right_at: None,
         button_counts: [0; 7],
+        qa_actions: [0; 4],
+        qa_tease: false,
         input_ready,
         hook,
         last_memory: Instant::now(),
@@ -900,6 +1201,10 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         inspect: Inspector::new(),
         panel: Panel::new(),
         sandbox_hidden: false,
+        demo: None,
+        over_panel: false,
+        diagnostic: None,
+        diag_result: None,
         bench,
         start: Instant::now(),
         secs: arg("--seconds")
@@ -915,6 +1220,8 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         raw_ok,
         testing,
         qa_instance: args.iter().any(|a| a == "--qa-instance"),
+        qa_panel_hover: args.iter().any(|a| a == "--qa-instance")
+            && args.iter().any(|a| a == "--qa-panel-hover"),
     };
     if a.bench == "sleep" {
         a.b.force(6);

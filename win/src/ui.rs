@@ -27,6 +27,7 @@ pub struct Paint {
     bh: i32,
     fonts: BTreeMap<(i32, bool), HFONT>,
     old_font: HGDIOBJ,
+    saved: i32,
 }
 impl Paint {
     pub unsafe fn new(dest: HDC, w: i32, h: i32, lw: i32, lh: i32) -> Option<Self> {
@@ -38,7 +39,7 @@ impl Paint {
             return None;
         }
         // Supersampled native UI only. Desktop pet rendering remains single-pass.
-        let mul = if lw <= 350 { 2.0 } else { 1.5 };
+        let mul = if lw <= 380 { 2.0 } else { 1.5 };
         let bw = (w as f32 * mul).round() as i32;
         let bh = (h as f32 * mul).round() as i32;
         let bmp = CreateCompatibleBitmap(dest, bw, bh);
@@ -63,6 +64,30 @@ impl Paint {
             bh,
             fonts: BTreeMap::new(),
             old_font,
+            saved: 0,
+        })
+    }
+    pub unsafe fn borrowed(dc: HDC, w: i32, h: i32, lw: i32, lh: i32) -> Option<Self> {
+        let saved = SaveDC(dc);
+        if saved == 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        let old_font = GetCurrentObject(dc, OBJ_FONT as u32);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        SetWindowExtEx(dc, lw, lh, null_mut());
+        SetViewportExtEx(dc, w, h, null_mut());
+        Some(Self {
+            dest: null_mut(),
+            dc,
+            bmp: null_mut(),
+            old: null_mut(),
+            w,
+            h,
+            bw: w,
+            bh: h,
+            fonts: BTreeMap::new(),
+            old_font,
+            saved,
         })
     }
     pub fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
@@ -191,15 +216,19 @@ impl Paint {
     }
     pub fn control(&mut self, x: i32, y: i32, w: i32, h: i32, s: &str, on: bool) {
         self.round(x, y, w, h, 9, GROUND, None);
-        self.text(x + 9, y, w - 25, h, s, 12, true, INK, false);
-        self.ellipse(
-            x + w - 16,
-            y + h / 2 - 4,
-            8,
-            8,
-            if on { AMBER } else { 0xb3b3b0 },
+        self.text(x + 7, y, w - 52, h, s, 12, true, INK, false);
+        let tx = x + w - 43;
+        let ty = y + (h - 18) / 2;
+        self.round(
+            tx,
+            ty,
+            36,
+            18,
+            9,
+            if on { 0xd99e2a } else { 0xb3b3b0 },
             None,
         );
+        self.ellipse(tx + if on { 20 } else { 2 }, ty + 2, 14, 14, 0xffffff, None);
     }
     pub fn slider(&self, x: i32, y: i32, w: i32, t: f32, dots: bool) {
         let k = (w as f32 * t.clamp(0., 1.)) as i32;
@@ -216,17 +245,56 @@ impl Paint {
     }
     pub fn image(&self, pixels: &[u32], n: usize, x: i32, y: i32, w: i32, h: i32, _bg: u32) {
         unsafe {
+            // GdiAlphaBlend ignores HALFTONE when resizing; interpolate premultiplied BGRA
+            // to actual device size before blending. This avoids jagged enlarged previews
+            // without rendering the articulated geometry again at a much larger resolution.
+            let mut bounds = [POINT { x, y }, POINT { x: x + w, y: y + h }];
+            LPtoDP(self.dc, bounds.as_mut_ptr(), 2);
+            let dw = (bounds[1].x - bounds[0].x).unsigned_abs() as usize;
+            let dh = (bounds[1].y - bounds[0].y).unsigned_abs() as usize;
+            let resample = (dw > n || dh > n) && (1..=960).contains(&dw) && (1..=960).contains(&dh);
+            let (bw, bh) = if resample { (dw, dh) } else { (n, n) };
             let mut b: BITMAPINFO = zeroed();
             b.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            b.bmiHeader.biWidth = n as i32;
-            b.bmiHeader.biHeight = -(n as i32);
+            b.bmiHeader.biWidth = bw as i32;
+            b.bmiHeader.biHeight = -(bh as i32);
             b.bmiHeader.biPlanes = 1;
             b.bmiHeader.biBitCount = 32;
             let mem = CreateCompatibleDC(self.dc);
             let mut ptr = std::ptr::null_mut();
             let bmp = CreateDIBSection(mem, &b, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
             if !bmp.is_null() && !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr.cast::<u32>(), pixels.len());
+                if resample {
+                    let dst = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), bw * bh);
+                    let axis = |i: usize, len: usize| {
+                        let q = (((i as f32 + 0.5) * n as f32 / len as f32 - 0.5)
+                            .clamp(0., n as f32 - 1.)
+                            * 256.) as usize;
+                        (q >> 8, ((q >> 8) + 1).min(n - 1), (q & 255) as u32)
+                    };
+                    let weights: Vec<_> = (0..bw).map(|i| axis(i, bw)).collect();
+                    let mix = |a: u32, b: u32, t: u32| {
+                        let k = 256 - t;
+                        let lo = (((a & 0x00ff00ff) * k + (b & 0x00ff00ff) * t + 0x00800080) >> 8)
+                            & 0x00ff00ff;
+                        let hi = ((((a >> 8) & 0x00ff00ff) * k
+                            + ((b >> 8) & 0x00ff00ff) * t
+                            + 0x00800080)
+                            >> 8)
+                            & 0x00ff00ff;
+                        lo | (hi << 8)
+                    };
+                    for (j, row) in dst.chunks_exact_mut(bw).enumerate() {
+                        let (a, b, t) = axis(j, bh);
+                        let top = &pixels[a * n..(a + 1) * n];
+                        let bot = &pixels[b * n..(b + 1) * n];
+                        for (v, &(l, r, f)) in row.iter_mut().zip(weights.iter()) {
+                            *v = mix(mix(top[l], top[r], f), mix(bot[l], bot[r], f), t);
+                        }
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr.cast::<u32>(), pixels.len());
+                }
                 let old = SelectObject(mem, bmp);
                 GdiAlphaBlend(
                     self.dc,
@@ -237,8 +305,8 @@ impl Paint {
                     mem,
                     0,
                     0,
-                    n as i32,
-                    n as i32,
+                    bw as i32,
+                    bh as i32,
                     BLENDFUNCTION {
                         BlendOp: AC_SRC_OVER as u8,
                         BlendFlags: 0,
@@ -265,13 +333,15 @@ impl Paint {
         w: i32,
         h: i32,
         bg: u32,
+        soft: bool,
     ) {
-        canvas.draw(
+        canvas.draw_style(
             &pose(clip, t, yaw),
             yaw,
             coat,
             bones,
             canvas.n as f32 / 142.,
+            soft,
         );
         self.image(&canvas.px, canvas.n, x, y, w, h, bg);
     }
@@ -285,11 +355,53 @@ impl Drop for Paint {
                     DeleteObject(*f);
                 }
             }
+            if self.saved != 0 {
+                RestoreDC(self.dc, self.saved);
+                return;
+            }
             SetMapMode(self.dc, MM_TEXT);
             SetStretchBltMode(self.dest, HALFTONE);
             StretchBlt(
                 self.dest, 0, 0, self.w, self.h, self.dc, 0, 0, self.bw, self.bh, SRCCOPY,
             );
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+/// Persistent native surface used for static inspector layout and one small animated layer.
+pub struct Backdrop {
+    pub dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    pub w: i32,
+    pub h: i32,
+}
+impl Backdrop {
+    pub unsafe fn new(target: HDC, w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(target);
+        if dc.is_null() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(target, w, h);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        Some(Self { dc, bmp, old, w, h })
+    }
+    pub unsafe fn blit(&self, dest: HDC) {
+        BitBlt(dest, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
+    }
+}
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        unsafe {
             SelectObject(self.dc, self.old);
             DeleteObject(self.bmp);
             DeleteDC(self.dc);

@@ -62,6 +62,9 @@ pub struct Inspector {
     cache: Vec<Vec<u32>>,
     cache_key: (usize, usize, usize),
     level: f32,
+    backdrop: Option<Backdrop>,
+    framebuffer: Option<Backdrop>,
+    backdrop_key: [i32; 12],
 }
 impl Inspector {
     pub fn new() -> Self {
@@ -85,10 +88,13 @@ impl Inspector {
             vy: 0.,
             brain: Brain::new(340., 315.),
             last: Instant::now(),
-            canvas: Canvas::new(300),
+            canvas: Canvas::new(240),
             cache: vec![],
             cache_key: (usize::MAX, 0, 0),
             level: 0.65,
+            backdrop: None,
+            framebuffer: None,
+            backdrop_key: [-1; 12],
         }
     }
     pub fn playground(&self) -> bool {
@@ -211,7 +217,7 @@ impl Inspector {
         p.fill(0, 0, WW, HH, GROUND);
         let mut ico = Canvas::new(60);
         p.cat(
-            &mut ico, 3, 0.12, REST, o.coat, false, 18, 14, 39, 39, GROUND,
+            &mut ico, 3, 0.12, REST, o.coat, false, 18, 14, 39, 39, GROUND, o.soft,
         );
         p.text(56, 16, 130, 37, "Cat cursor", 17, true, INK, false);
         p.round(344, 20, 115, 28, 14, PAPER, Some(LINE));
@@ -227,6 +233,9 @@ impl Inspector {
                 "Tuxedo cat",
                 "Snow cat",
                 "Tabby cat",
+                "Calico",
+                "British blue",
+                "Ragdoll",
             ][o.coat],
             11,
             true,
@@ -254,7 +263,7 @@ impl Inspector {
         }
         p.line(0, 64, WW, 64, LINE, 1);
     }
-    fn mechanism(&mut self, p: &mut Paint, o: Options) {
+    fn mechanism_static(&mut self, p: &mut Paint) {
         // The upstream light-gray 3/4 platform with eight direction markers.
         p.ellipse(268, 291, 204, 82, 0xdfdfdc, None);
         for i in 0..8 {
@@ -270,19 +279,6 @@ impl Inspector {
                 None,
             );
         }
-        p.cat(
-            &mut self.canvas,
-            self.clip,
-            self.phase,
-            self.yaw,
-            o.coat,
-            self.bones,
-            245,
-            134,
-            250,
-            250,
-            GROUND,
-        );
         for (i, x, y, w) in Self::clip_rows() {
             p.pill(x, y, w, 28, CLIPS[i], i == self.clip)
         }
@@ -301,20 +297,6 @@ impl Inspector {
             p.ellipse(228 + i as i32 * 38, 549, 33, 33, PAPER, None);
             p.text(228 + i as i32 * 38, 549, 33, 33, s, 15, true, INK, true);
         }
-        let frame =
-            ((self.phase * FRAMES[self.clip] as f32) as usize).min(FRAMES[self.clip] - 1) + 1;
-        p.text(
-            354,
-            549,
-            234,
-            34,
-            &format!("Frame {frame:02} / {}", FRAMES[self.clip]),
-            13,
-            true,
-            TEXT,
-            false,
-        );
-        p.slider(228, 603, 470, self.phase, false);
         for (i, s) in ["0.25×", "0.5×", "1×"].iter().enumerate() {
             p.pill(228 + i as i32 * 72, 627, 64, 29, s, self.speed == i)
         }
@@ -331,9 +313,39 @@ impl Inspector {
             self.bones,
         );
     }
+    fn mechanism_dynamic(&mut self, p: &mut Paint, o: Options) {
+        p.cat(
+            &mut self.canvas,
+            self.clip,
+            self.phase,
+            self.yaw,
+            o.coat,
+            self.bones,
+            245,
+            134,
+            250,
+            250,
+            GROUND,
+            o.soft,
+        );
+        let frame =
+            ((self.phase * FRAMES[self.clip] as f32) as usize).min(FRAMES[self.clip] - 1) + 1;
+        p.text(
+            354,
+            549,
+            234,
+            34,
+            &format!("Frame {frame:02} / {}", FRAMES[self.clip]),
+            13,
+            true,
+            TEXT,
+            false,
+        );
+        p.slider(228, 603, 470, self.phase, false);
+    }
     fn ensure_cache(&mut self, o: Options) {
         let key = (
-            o.coat,
+            o.coat + if o.soft { 0 } else { crate::rig::COAT_COUNT },
             if self.detail { self.clip + 1 } else { 0 },
             self.page,
         );
@@ -345,19 +357,27 @@ impl Inspector {
         let mut c = Canvas::new(120);
         if self.detail {
             for i in self.page * 16..((self.page + 1) * 16).min(FRAMES[self.clip]) {
-                c.draw(
+                c.draw_style(
                     &pose(self.clip, i as f32 / (FRAMES[self.clip] - 1) as f32, REST),
                     REST,
                     o.coat,
                     false,
                     0.84,
+                    o.soft,
                 );
                 self.cache.push(c.px.clone());
             }
         } else {
             for i in self.page * 6..((self.page + 1) * 6).min(17) {
                 for j in 0..4 {
-                    c.draw(&pose(i, j as f32 / 4., REST), REST, o.coat, false, 0.76);
+                    c.draw_style(
+                        &pose(i, j as f32 / 4., REST),
+                        REST,
+                        o.coat,
+                        false,
+                        0.76,
+                        o.soft,
+                    );
                     self.cache.push(c.px.clone());
                 }
             }
@@ -468,7 +488,7 @@ impl Inspector {
         );
         p.pill(636, 655, 76, 29, "下一页 ›", false);
     }
-    fn playground_paint(&mut self, p: &mut Paint, o: Options) {
+    fn playground_static(&mut self, p: &mut Paint) {
         p.round(22, 86, 696, 577, 20, PAPER, None);
         for y in (105..650).step_by(20) {
             for x in (43..708).step_by(20) {
@@ -476,6 +496,21 @@ impl Inspector {
             }
         }
         p.round(38, 113, 48, 488, 24, GROUND, Some(LINE));
+        p.round(57, 144, 8, 425, 4, DIM, None);
+        p.text(40, 120, 44, 22, "♫", 16, true, INK, true);
+        p.text(
+            100,
+            612,
+            594,
+            35,
+            "移动光标、点击、拖毛线球、滚轮；左侧音量条仅模拟喵叫。",
+            12,
+            false,
+            TEXT,
+            true,
+        );
+    }
+    fn playground_dynamic(&mut self, p: &mut Paint, o: Options) {
         let level = self.level;
         let knob = 567 - (level * 411.) as i32;
         p.round(57, 144, 8, 425, 4, DIM, None);
@@ -505,12 +540,13 @@ impl Inspector {
         let scale = 0.78;
         let px = (self.brain.x - 75. - anchor.0 * scale) as i32;
         let py = (self.brain.y - 75. - (33.6 + anchor.1) * scale) as i32;
-        self.canvas.draw(
+        self.canvas.draw_style(
             &self.brain.pose,
             self.brain.yaw,
             o.coat,
             false,
             self.canvas.n as f32 / 174. * scale,
+            o.soft,
         );
         p.image(&self.canvas.px, self.canvas.n, px, py, 150, 150, PAPER);
         if self.held != 2 {
@@ -523,28 +559,68 @@ impl Inspector {
                 Some(PAPER),
             );
         }
-        p.text(
-            100,
-            612,
-            594,
-            35,
-            "移动光标、点击、拖毛线球、滚轮；左侧音量条仅模拟喵叫。",
-            12,
-            false,
-            TEXT,
-            true,
-        );
+    }
+    fn clear_surfaces(&mut self) {
+        self.backdrop = None;
+        self.framebuffer = None;
+        self.backdrop_key = [-1; 12];
     }
     unsafe fn paint(&mut self, dc: HDC, w: i32, h: i32, o: Options) {
-        let Some(mut p) = Paint::new(dc, w, h, WW, HH) else {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let dir = ((self.yaw / TAU * 8.).round() as i32).rem_euclid(8);
+        let key = [
+            w,
+            h,
+            self.tab as i32,
+            self.clip as i32,
+            o.coat as i32,
+            o.soft as i32,
+            self.bones as i32,
+            self.playing as i32,
+            self.speed as i32,
+            self.detail as i32,
+            self.page as i32,
+            dir,
+        ];
+        let size_changed = self.backdrop.as_ref().is_none_or(|b| b.w != w || b.h != h);
+        if size_changed {
+            self.clear_surfaces();
+            self.backdrop = Backdrop::new(dc, w, h);
+            self.framebuffer = Backdrop::new(dc, w, h);
+        }
+        let Some(back) = self.backdrop.as_ref().map(|b| b.dc) else {
             return;
         };
-        self.header(&mut p, o);
-        match self.tab {
-            0 => self.mechanism(&mut p, o),
-            1 => self.sprites(&mut p, o),
-            _ => self.playground_paint(&mut p, o),
+        if key != self.backdrop_key {
+            if let Some(mut p) = Paint::new(back, w, h, WW, HH) {
+                self.header(&mut p, o);
+                match self.tab {
+                    0 => self.mechanism_static(&mut p),
+                    1 => self.sprites(&mut p, o),
+                    _ => self.playground_static(&mut p),
+                }
+                self.backdrop_key = key;
+            } else {
+                return;
+            }
         }
+        if self.tab == 1 {
+            self.backdrop.as_ref().unwrap().blit(dc);
+            return;
+        }
+        let Some(frame) = self.framebuffer.as_ref().map(|b| b.dc) else {
+            return;
+        };
+        self.backdrop.as_ref().unwrap().blit(frame);
+        if let Some(mut p) = Paint::borrowed(frame, w, h, WW, HH) {
+            match self.tab {
+                0 => self.mechanism_dynamic(&mut p, o),
+                _ => self.playground_dynamic(&mut p, o),
+            }
+        }
+        self.framebuffer.as_ref().unwrap().blit(dc);
     }
     fn turn_page(&mut self, delta: i32) {
         let max = if self.detail {
@@ -692,6 +768,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
         WM_CLOSE => {
             KillTimer(h, 5);
+            with(|a| a.inspect.clear_surfaces());
             ShowWindow(h, SW_HIDE);
             return 0;
         }
@@ -701,7 +778,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                     if let Some((c, p)) = a.inspect.tick(a.o) {
                         a.preview_sound(c, p);
                     }
-                    if a.inspect.tab != 1 {
+                    if a.inspect.playground() || (a.inspect.tab == 0 && a.inspect.playing) {
                         InvalidateRect(h, null(), 0);
                     }
                 });

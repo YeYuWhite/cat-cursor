@@ -51,7 +51,7 @@ fn main() {
             .get(5)
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0)
-            .min(4);
+            .min(rig::COAT_COUNT - 1);
         std::fs::create_dir_all(dir).unwrap();
         let mut c = render::Canvas::new(192);
         for i in 0..count {
@@ -70,7 +70,7 @@ fn main() {
         let dir = std::path::Path::new(args.get(1).map(String::as_str).unwrap_or("qa"));
         std::fs::create_dir_all(dir).unwrap();
         for i in 0..17 {
-            for j in 0..5 {
+            for j in 0..rig::COAT_COUNT {
                 let mut c = render::Canvas::new(192);
                 c.draw(&rig::pose(i, 0.38, rig::REST), rig::REST, j, false, 1.3);
                 c.ppm(&dir.join(format!("{i:02}-{j}.ppm")));

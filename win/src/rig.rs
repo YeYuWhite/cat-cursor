@@ -46,19 +46,26 @@ pub const DUR: [f32; 17] = [
 pub const FRAMES: [usize; 17] = [
     32, 16, 12, 32, 32, 32, 32, 42, 16, 16, 20, 16, 48, 40, 24, 28, 24,
 ];
-pub const PALETTES: [[u32; 6]; 5] = [
+pub const COAT_COUNT: usize = 8;
+pub const PALETTES: [[u32; 6]; COAT_COUNT] = [
     [0x050505, 0x414141, 0xeab73c, 0x050505, 0xf6f6f3, 0xa32a38],
     [0xee8e35, 0xb4520f, 0xfff3d6, 0xc55f14, 0xf6f6f3, 0x6b1420],
     [0x101116, 0x4d505c, 0xeab73c, 0xf7f4ed, 0xf6f6f3, 0xa32a38],
     [0xf7f5f0, 0xcbc7be, 0x285b8e, 0xf7f5f0, 0xdcdad4, 0xb84a5a],
     [0x888d96, 0x5e636c, 0xfaf6e6, 0x4e535e, 0xf6f6f3, 0x8f2d3a],
+    [0xffefd7, 0xba927c, 0xfff8e6, 0xc96b36, 0xc4a08b, 0xb85d64],
+    [0x8996a9, 0x646e81, 0xf0bc66, 0x68788b, 0xd1d2d3, 0xa05e6d],
+    [0xf3e9de, 0x9a8b86, 0x83c4e7, 0x87726e, 0xd7c8bd, 0xb56d79],
 ];
-pub const COATS: [&str; 5] = [
+pub const COATS: [&str; COAT_COUNT] = [
     "黑猫 Black",
     "橘猫 Orange",
     "燕尾服 Tuxedo",
     "雪猫 Snow",
     "虎斑 Tabby",
+    "三花 Calico",
+    "英短 British Shorthair",
+    "布偶 Ragdoll",
 ];
 pub type Pose = [f32; 70];
 const DATA: &[u8; 19 * 129 * 70 * 2] = include_bytes!("../assets/poses.bin");

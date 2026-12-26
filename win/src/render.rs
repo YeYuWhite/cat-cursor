@@ -7,11 +7,44 @@ pub struct Canvas {
     d: Vec<f32>,
     z: Vec<f32>,
     part: Vec<u8>,
+    near_part: Vec<u8>,
+    near_z: Vec<f32>,
     head_dist: Vec<f32>,
     ear_dist: Vec<f32>,
+    body_dist: Vec<f32>,
+    limb_dist: Vec<f32>,
+    tail_dist: Vec<f32>,
+    soft: bool,
     s: f32,
     cx: f32,
     cy: f32,
+}
+// World-space material bases are fixed for the duration of a frame.
+struct MaterialFrame {
+    fwd: V,
+    side: V,
+    up: V,
+    head: [V; 3],
+    segments: [(V, f32); 12],
+    mid_depth: f32,
+}
+impl MaterialFrame {
+    fn new(r: &Rig) -> Self {
+        let fwd = (r.chest - r.pelvis).norm();
+        Self {
+            fwd: fwd * (1. / 26.),
+            side: V(fwd.2, 0., -fwd.0).norm() * (1. / 18.),
+            up: (V(0., 1., 0.) - fwd * fwd.1).norm() * (1. / 18.),
+            head: std::array::from_fn(|j| {
+                r.ax[j] * (1. / (r.ax[j].dot(r.ax[j]).max(0.001) * [26., 20., 21.5][j]))
+            }),
+            segments: std::array::from_fn(|j| {
+                let v = r.tail[j + 1] - r.tail[j];
+                (v, 1. / v.dot(v).max(0.001))
+            }),
+            mid_depth: project(r.mid).2,
+        }
+    }
 }
 fn rgba(c: u32, a: f32) -> u32 {
     let a = a.clamp(0., 1.);
@@ -31,8 +64,14 @@ impl Canvas {
             d: vec![10.; n * n],
             z: vec![-1000.; n * n],
             part: vec![0; n * n],
+            near_part: vec![255; n * n],
+            near_z: vec![0.; n * n],
             head_dist: vec![999.; n * n],
             ear_dist: vec![999.; n * n],
+            body_dist: vec![999.; n * n],
+            limb_dist: vec![999.; n * n],
+            tail_dist: vec![999.; n * n],
+            soft: true,
             s: 1.,
             cx: 0.,
             cy: 0.,
@@ -80,6 +119,13 @@ impl Canvas {
             c.1 + ry + pad,
         );
         let rr = rx.min(ry).max(0.25);
+        let group = match id {
+            0 => &mut self.body_dist,
+            1..=4 => &mut self.limb_dist,
+            5 => &mut self.tail_dist,
+            6 => &mut self.head_dist,
+            _ => &mut self.ear_dist,
+        };
         for j in y0..y1 {
             let v = j as f32 + 0.5 - c.1;
             for i in x0..x1 {
@@ -87,13 +133,17 @@ impl Canvas {
                 let q = (u * u * m + 2. * u * v * k + v * v * l).max(0.);
                 let d = (q.sqrt() - 1.) * rr;
                 let n = j * self.n + i;
-                if id == 6 {
-                    self.head_dist[n] = self.head_dist[n].min(d)
-                } else if id == 7 || id == 8 {
-                    self.ear_dist[n] = self.ear_dist[n].min(d)
-                }
+                group[n] = group[n].min(d);
                 if d < self.d[n] {
-                    self.d[n] = d
+                    self.d[n] = d;
+                    // The smooth union can fill pixels just outside all original ellipsoids.
+                    // Give those pixels the actual closest curved surface material rather
+                    // than the torso's fallback (which produced white specks on dark ears/tails).
+                    if q > 1. && self.part[n] == 255 {
+                        self.near_part[n] = id;
+                        let inv = q.sqrt().recip();
+                        self.near_z[n] = c.2 + (bx * u + by * v) * inv;
+                    }
                 }
                 if q <= 1. {
                     let dep = c.2 + bx * u + by * v + zd * (1. - q).sqrt();
@@ -240,6 +290,60 @@ impl Canvas {
             }
         }
     }
+    fn face_fill(&mut self, r: &Rig, az: f32, el: f32, coords: &[(f32, f32)], color: u32) {
+        let n = V(az.sin() * el.cos(), el.sin(), az.cos() * el.cos());
+        let map = |v: V| {
+            v * (1. / ((v.0 / 26.).powi(2) + (v.1 / 20.).powi(2) + (v.2 / 21.5).powi(2)).sqrt())
+        };
+        let b = map(n);
+        let normal = V(b.0 / 676., b.1 / 400., b.2 / 462.25).norm();
+        let h = V(normal.2, 0., -normal.0).norm();
+        let v = normal.cross(h);
+        let mut pts = vec![];
+        for &(x, y) in coords {
+            let k = map(b + h * x + v * y);
+            let nn = r.ax[0] * (k.0 / 676.) + r.ax[1] * (k.1 / 400.) + r.ax[2] * (k.2 / 462.25);
+            if project(nn).2 > 0.001 {
+                pts.push(self.scr(r.hp(k.0, k.1, k.2)));
+            }
+        }
+        if pts.len() < 3 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.rect(
+            pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) - 1.,
+            pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min) - 1.,
+            pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max) + 1.,
+            pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max) + 1.,
+        );
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let index = y * self.n + x;
+                if self.part[index] != 6 {
+                    continue;
+                }
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut inside = false;
+                let mut dist = f32::INFINITY;
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0
+                    {
+                        inside = !inside;
+                    }
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let t = ((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy).max(0.001);
+                    let t = t.clamp(0., 1.);
+                    dist = dist.min((px - a.0 - dx * t).hypot(py - a.1 - dy * t));
+                }
+                let a = (0.5 - if inside { -dist } else { dist }).clamp(0., 1.);
+                if a > 0. {
+                    self.px[index] = over(rgba(color, a), self.px[index]);
+                }
+            }
+        }
+    }
     fn decal(&mut self, r: &Rig, a: f32, e: f32, pts: &[(f32, f32)], w: f32, c: u32) {
         let n = V(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
         let map = |v: V| {
@@ -267,41 +371,218 @@ impl Canvas {
             prev = Some(p)
         }
     }
-    fn text(&mut self, t: &str, x: f32, y: f32, s: f32, c: u32) {
-        let mut xx = x;
-        for ch in t.chars() {
-            let rows: [u8; 5] = match ch {
-                'M' => [17, 27, 21, 17, 17],
-                'E' => [31, 16, 30, 16, 31],
-                'O' => [14, 17, 17, 17, 14],
-                'W' => [17, 17, 21, 27, 17],
-                '!' => [4, 4, 4, 0, 4],
-                _ => [31, 2, 4, 8, 31],
-            };
-            for (j, b) in rows.iter().enumerate() {
-                for i in 0..5 {
-                    if b & (16 >> i) != 0 {
-                        let a = V(xx + i as f32 * s, y + j as f32 * s, 0.);
-                        self.stroke(a, a, s * 0.66, c, 1., false)
+    fn mix_color(a: u32, b: u32, t: f32) -> u32 {
+        let t = t.clamp(0., 1.);
+        let f = |i: u32| {
+            let aa = ((a >> i) & 255) as f32;
+            let bb = ((b >> i) & 255) as f32;
+            ((aa + (bb - aa) * t + 0.5) as u32) << i
+        };
+        f(16) | f(8) | f(0)
+    }
+    fn patch(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+        let u = (x - cx) / rx;
+        let v = (y - cy) / ry;
+        let d = u * u + v * v + 0.09 * (x * 9. + y * 4.).sin() + 0.065 * (y * 12. - x * 5.).sin();
+        1. - smooth(0.73, 1.24, d)
+    }
+    fn soft_fur(&self, r: &Rig, m: &MaterialFrame, i: usize, coat: usize, id: u8) -> u32 {
+        let n = self.n;
+        let sx = (i % n) as f32 + 0.5;
+        let sy = (i / n) as f32 + 0.5;
+        let depth = if self.part[i] != 255 {
+            self.z[i] / self.s
+        } else if self.near_part[i] != 255 {
+            self.near_z[i] / self.s
+        } else {
+            m.mid_depth
+        };
+        let (x, v) = ((sx - self.cx) / self.s, (sy - self.cy) / self.s);
+        let w = V(
+            x,
+            depth * 0.3746066 - v * 0.9271839,
+            depth * 0.9271839 + v * 0.3746066,
+        );
+        let local = w - r.mid;
+        let head_part = matches!(id, 6..=8);
+        let height = if head_part { 0. } else { local.dot(m.up) };
+        let (head_x, head_y, head_z) = if head_part {
+            let q = w - r.head;
+            (q.dot(m.head[0]), q.dot(m.head[1]), q.dot(m.head[2]))
+        } else {
+            (0., 0., 0.)
+        };
+        let mut base = PALETTES[coat][0];
+        if coat == 5 {
+            let cream = 0xffefd8;
+            let amber = 0xeaa06b;
+            let cocoa = 0x594a47;
+            if id >= 6 && id <= 8 {
+                let orange = Self::patch(head_x, head_y, 0.62, 0.36, 0.88, 1.10)
+                    .max(Self::patch(head_x, head_y, -0.65, 0.62, 0.57, 0.75))
+                    * smooth(-0.88, -0.10, head_z);
+                let dark = Self::patch(head_x, head_y, -0.62, 0.82, 0.42, 0.57).max(
+                    Self::patch(head_z, head_y, -0.79, 0.44, 0.45, 0.62)
+                        * smooth(0.1, 0.85, -head_x),
+                );
+                let (orange, dark) = if id == 7 {
+                    (
+                        orange.max(smooth(0.43, 1.15, head_y)),
+                        dark.max(smooth(1.05, 1.68, head_y) * 0.82),
+                    )
+                } else if id == 8 {
+                    (orange, dark.max(smooth(0.70, 1.48, head_y)))
+                } else {
+                    (orange, dark)
+                };
+                base = Self::mix_color(Self::mix_color(cream, amber, orange), cocoa, dark);
+            } else if id == 5 {
+                let mut best = f32::INFINITY;
+                let mut pos = 0.;
+                for j in 0..12 {
+                    let (d, inv) = m.segments[j];
+                    let off = w - r.tail[j];
+                    let t = (off.dot(d) * inv).clamp(0., 1.);
+                    let e = off - d * t;
+                    let q = e.dot(e);
+                    if q < best {
+                        best = q;
+                        pos = (j as f32 + t) / 12.;
                     }
                 }
+                base = Self::mix_color(
+                    Self::mix_color(cream, amber, smooth(0.18, 0.38, pos)),
+                    cocoa,
+                    smooth(0.70, 0.88, pos),
+                );
+            } else {
+                let (along, lateral) = (local.dot(m.fwd), local.dot(m.side));
+                let noise = 0.08 * (along * 11. + lateral * 7. + height * 3.).sin();
+                let blob = |u: f32,
+                            v: f32,
+                            h: f32,
+                            cu: f32,
+                            cv: f32,
+                            ch: f32,
+                            ru: f32,
+                            rv: f32,
+                            rh: f32| {
+                    let q = ((u - cu) / ru).powi(2)
+                        + ((v - cv) / rv).powi(2)
+                        + ((h - ch) / rh).powi(2)
+                        + noise;
+                    1. - smooth(0.77, 1.23, q)
+                };
+                let orange = blob(along, lateral, height, 0.03, 0.72, 0.05, 0.56, 0.87, 0.93).max(
+                    blob(along, lateral, height, 0.58, -0.63, 0.14, 0.55, 0.88, 0.94),
+                );
+                let saddle = blob(along, lateral, height, -0.42, 0.12, 0.67, 0.78, 1.02, 0.70);
+                base = Self::mix_color(Self::mix_color(cream, amber, orange), cocoa, saddle);
+                if matches!(id, 1..=4) {
+                    base = Self::mix_color(base, cream, 1. - smooth(4., 14., w.1));
+                }
             }
-            xx += s * 6.;
         }
+        if coat == 7 {
+            let point = 0x89736e;
+            if id >= 6 && id <= 8 {
+                let mask =
+                    Self::patch(head_x, head_y, 0., 0.04, 0.83, 0.92) * smooth(0.06, 0.76, head_z);
+                let dark = if id >= 7 {
+                    mask.max(smooth(0.38, 1.28, head_y))
+                } else {
+                    mask
+                };
+                base = Self::mix_color(0xf4eadc, point, dark);
+            } else if id == 5 {
+                base = Self::mix_color(0xd2bfb1, 0x786362, smooth(-0.2, 0.7, height));
+            } else if matches!(id, 1..=4) {
+                base = Self::mix_color(0xf4eadc, point, 1. - smooth(3., 16., w.1));
+            } else {
+                base = Self::mix_color(0xf4eadc, 0xc6b5aa, 0.25 * smooth(-0.1, 0.8, height));
+            }
+        }
+        if self.soft && coat >= 5 && matches!(id, 7 | 8) {
+            let side = if id == 7 { 1. } else { -1. };
+            let inner = Self::patch(head_x, head_y, side * 0.75, 1.32, 0.28, 0.51)
+                * smooth(-0.25, 0.25, head_z);
+            base = Self::mix_color(
+                base,
+                if coat == 6 { 0xa79cae } else { 0xd5a08a },
+                inner * 0.62,
+            );
+        }
+        if !self.soft {
+            return base;
+        }
+        // One smooth, rig-attached warm diffuse gradient across fur, rather than a hard plastic specular.
+        let high = if matches!(id, 6..=8) {
+            (head_y + 1.) * 0.42
+        } else {
+            (height + 1.) * 0.38
+        };
+        let light = (0.45 + high * 0.46 - (local.0 / 70.) * 0.18
+            + 0.08 * (depth / 50.).clamp(-1., 1.))
+        .clamp(0., 1.);
+        if coat == 0 {
+            return Self::mix_color(0x080a0e, 0x2d2e35, light * 0.85);
+        }
+        let shadow = Self::mix_color(base, 0x76575a, 0.15 * (1. - light));
+        Self::mix_color(shadow, 0xfff8ea, 0.14 * light)
     }
     pub fn draw(&mut self, p: &Pose, yaw: f32, coat: usize, bones: bool, scale: f32) {
+        self.draw_style(p, yaw, coat, bones, scale, true)
+    }
+    pub fn draw_style(
+        &mut self,
+        p: &Pose,
+        yaw: f32,
+        coat: usize,
+        bones: bool,
+        scale: f32,
+        soft: bool,
+    ) {
+        self.soft = soft;
+        let coat = coat.min(COAT_COUNT - 1);
         let n = self.n;
         self.px.fill(0);
         self.d.fill(999.);
         self.z.fill(-1000.);
         self.part.fill(255);
+        self.near_part.fill(255);
         self.head_dist.fill(999.);
         self.ear_dist.fill(999.);
+        self.body_dist.fill(999.);
+        self.limb_dist.fill(999.);
+        self.tail_dist.fill(999.);
         self.s = scale;
         self.cx = n as f32 * 0.5;
         self.cy = n as f32 * 0.5 + 33.6 * scale;
-        let r = Rig::solve(p, yaw);
-        let pal = PALETTES[coat % 5];
+        let mut r = Rig::solve(p, yaw);
+        if coat == 6 || coat == 7 {
+            let sx = if coat == 6 { 1.11 } else { 1.06 };
+            let sy = if coat == 6 { 1.045 } else { 1.015 };
+            let sz = if coat == 6 { 1.06 } else { 1.025 };
+            let axes = r.ax.map(|v| v.norm());
+            for ear in &mut r.ears {
+                for q in ear.iter_mut() {
+                    let v = *q - r.head;
+                    *q = r.head
+                        + axes[0] * (v.dot(axes[0]) * sx)
+                        + axes[1] * (v.dot(axes[1]) * sy)
+                        + axes[2] * (v.dot(axes[2]) * sz);
+                }
+                if coat == 6 {
+                    ear[1] = ear[0].mix(ear[2], 0.5).mix(ear[1], 0.77);
+                }
+            }
+            r.ax[0] = r.ax[0] * sx;
+            r.ax[1] = r.ax[1] * sy;
+            r.ax[2] = r.ax[2] * sz;
+        }
+        let slim = if self.soft { 0.89 } else { 1. };
+
+        let pal = PALETTES[coat];
         let sh = self.scr(V(r.mid.0 + 3., 0., r.mid.2));
         let rx = 23. * scale * p[59].max(0.5);
         let ry = 6. * scale;
@@ -316,13 +597,17 @@ impl Canvas {
             let t = i as f32 / 14.;
             self.ball(
                 V::quad(r.pelvis, r.mid, r.chest, t),
-                14.7 + r.up * (4. - 2. * t),
+                (14.7 + r.up * (4. - 2. * t)) * slim,
                 0,
             )
         }
         for i in 1..=8 {
             let t = i as f32 / 8.;
-            self.ball(r.chest.mix(r.head, t), 14.6 - 4. * t, 0)
+            self.ball(
+                r.chest.mix(r.head, t),
+                (14.6 - 4. * t) * if self.soft { 0.88 } else { 1. },
+                0,
+            )
         }
         for (i, l) in r.leg.iter().enumerate() {
             let ctrl = l[1] * 1.7 - (l[0] + l[2]) * 0.35;
@@ -331,18 +616,25 @@ impl Canvas {
                 let rr = if i < 2 { 7.4 } else { 8.6 + 3.4 * r.up };
                 self.ball(
                     V::quad(l[0], ctrl, l[2], t),
-                    rr + (5.1 - rr) * t,
+                    (rr + (5.1 - rr) * t) * if self.soft { 0.93 } else { 1. },
                     i as u8 + 1,
                 )
             }
-            self.ball(l[3], 5.05, i as u8 + 1)
+            if self.soft {
+                for j in 0..=4 {
+                    let t = j as f32 / 4.;
+                    self.ball(l[2].mix(l[3], t), 4.8 - 0.55 * t, i as u8 + 1);
+                }
+            } else {
+                self.ball(l[3], 5.05, i as u8 + 1)
+            }
         }
         for j in 0..=36 {
             let f = j as f32 / 3.;
             let k = (f.floor() as usize).min(11);
             self.ball(
                 r.tail[k].mix(r.tail[k + 1], f - k as f32),
-                4.5 - 2.8 * f / 12.,
+                (4.5 - 2.8 * f / 12.) * if coat == 7 { 1.18 } else { 1. },
                 5,
             )
         }
@@ -363,36 +655,115 @@ impl Canvas {
                 )
             }
         }
-        let out = 3.1 * scale;
+        let out = if self.soft { 2.8 * scale } else { 3.1 * scale };
+        let union = |a: f32, b: f32, k: f32| {
+            let q = (k - (a - b).abs()).max(0.);
+            a.min(b) - q * q / (4. * k)
+        };
+        let mut edge = if self.soft {
+            [
+                0xd8d5d0, 0xc3a087, 0xd3c9c4, 0xc6b7b0, 0xb7bac0, 0xa77b6c, 0xa2aab8, 0xbcaaa3,
+            ][coat]
+        } else if coat == 5 {
+            0xf6f6f3
+        } else {
+            pal[4]
+        };
+        let material = MaterialFrame::new(&r);
+        let mut edge_row = usize::MAX;
         for i in 0..n * n {
-            // Smooth only the head-to-ear union. Separate fields preserve the pointed tips
-            // and keep the muzzle/body/feet outline and depth data unchanged.
-            let (h, e) = (self.head_dist[i], self.ear_dist[i]);
-            let k = 5.8 * scale;
-            let smooth_distance = if h.min(e) < out + k && (h - e).abs() < k {
-                let x = k - (h - e).abs();
-                h.min(e) - x * x / (4. * k)
-            } else {
-                h.min(e)
-            };
-            let d = self.d[i].min(smooth_distance);
-            if d > out + 0.6 {
+            if self.d[i] > out + 3.5 * scale + 1. {
                 continue;
             }
-            let mut b = over(rgba(pal[4], (out + 0.5 - d).clamp(0., 1.)), self.px[i]);
+            let h = self.head_dist[i];
+            let e = self.ear_dist[i];
+            let d = if self.soft {
+                let torso = union(
+                    union(self.body_dist[i], self.limb_dist[i], 6.1 * scale),
+                    self.tail_dist[i],
+                    5.2 * scale,
+                );
+                let skull = union(h, e, 8.0 * scale);
+                union(torso, skull, 6.1 * scale)
+            } else {
+                self.d[i].min(union(h, e, 5.8 * scale))
+            };
+            self.d[i] = d;
+            if d > out + 1. {
+                continue;
+            }
+            if self.soft && i / n != edge_row {
+                edge_row = i / n;
+                let t = (edge_row as f32 / n as f32).clamp(0., 1.);
+                edge = Self::mix_color(
+                    [
+                        0xe5e2dc, 0xd4b499, 0xe0d5d1, 0xd7cac1, 0xc8ccd0, 0xb99180, 0xc3ccd7,
+                        0xd3c4b8,
+                    ][coat],
+                    [
+                        0xc1beb8, 0xa88165, 0xc1b3ac, 0xb4a29a, 0xa3a5ab, 0x926759, 0x919cac,
+                        0xa08880,
+                    ][coat],
+                    t,
+                );
+            }
+            let a = if self.soft {
+                1. - smooth(-0.75, 0.75, d - out)
+            } else {
+                (out + 0.5 - d).clamp(0., 1.)
+            };
+            let mut px = over(rgba(edge, a), self.px[i]);
             let id = self.part[i];
-            let color = pal[0];
-            let rim = id != 255
-                && i > n
-                && self.part[i - n] != id
-                && self.part[i - n] != 255
-                && !((6..=8).contains(&id) && (6..=8).contains(&self.part[i - n]))
-                && (self.z[i] - self.z[i - n]).abs() > 2. * scale;
-            b = over(
-                rgba(if rim { pal[1] } else { color }, (0.5 - d).clamp(0., 1.)),
-                b,
-            );
-            self.px[i] = b
+            let fill_a = if self.soft {
+                1. - smooth(-0.8, 0.8, d)
+            } else {
+                (0.5 - d).clamp(0., 1.)
+            };
+            if fill_a > 0. {
+                let mut color = if self.soft || coat >= 5 {
+                    let color_id = if id == 255 { self.near_part[i] } else { id };
+                    self.soft_fur(&r, &material, i, coat, color_id)
+                } else {
+                    pal[0]
+                };
+                if self.soft && id != 255 {
+                    let mut shadow = 0f32;
+                    for j in [
+                        i.checked_sub(1),
+                        i.checked_sub(n),
+                        i.checked_add(1).filter(|v| *v < n * n),
+                        i.checked_add(n).filter(|v| *v < n * n),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let other = self.part[j];
+                        if other != 255
+                            && other != id
+                            && !((6..=8).contains(&id) && (6..=8).contains(&other))
+                        {
+                            shadow =
+                                shadow.max(smooth(1.5 * scale, 9. * scale, self.z[j] - self.z[i]));
+                        }
+                    }
+                    if shadow > 0. {
+                        color = Self::mix_color(
+                            color,
+                            if coat == 0 { 0x030405 } else { 0x58433c },
+                            0.12 * shadow,
+                        );
+                    }
+                }
+                let rim = !self.soft
+                    && id != 255
+                    && i > n
+                    && self.part[i - n] != id
+                    && self.part[i - n] != 255
+                    && !((6..=8).contains(&id) && (6..=8).contains(&self.part[i - n]))
+                    && (self.z[i] - self.z[i - n]).abs() > 2. * scale;
+                px = over(rgba(if rim { pal[1] } else { color }, fill_a), px);
+            }
+            self.px[i] = px;
         }
         if coat == 2 {
             // Accessory markings are clipped by the actual visible rig part, not by screen height.
@@ -444,7 +815,7 @@ impl Canvas {
                     pos,
                     tan,
                     up,
-                    14.7 + r.up * (4. - 2. * t),
+                    (14.7 + r.up * (4. - 2. * t)) * slim,
                     arc,
                     width,
                     pal[3],
@@ -526,8 +897,12 @@ impl Canvas {
             let happy = p[52].clamp(0., 1.);
             let dizzy = p[53].clamp(0., 1.);
             let lid = happy.max(1. - smooth(0.3, 0.55, open));
-            let lids = [0xeab73c, 0x4a1f06, 0xeab73c, 0x3d3a35, 0x2a2d33];
-            let pupils = [0, 0x1d0d04, 0, 0x162e47, 0x1b1e22];
+            let lids = [
+                0xeab73c, 0x4a1f06, 0xeab73c, 0x3d3a35, 0x2a2d33, 0x513933, 0xd7a24f, 0x54516b,
+            ];
+            let pupils = [
+                0, 0x1d0d04, 0, 0x162e47, 0x1b1e22, 0x382d2c, 0x322c36, 0x233d55,
+            ];
             let az = side * 0.485 + p[50].clamp(-1., 1.) * 0.09;
             let el = 0.12 + p[51].clamp(-1., 1.) * 0.09;
             if dizzy > 0.5 {
@@ -563,7 +938,13 @@ impl Canvas {
                 )
             });
             if pupils[coat] != 0 && lid <= 0.5 {
-                self.decal(&r, az, el, &[(0., -1.6), (0., 1.6)], 2., pupils[coat]);
+                if self.soft && coat >= 5 {
+                    self.face_fill(&r, az, el, &pts, pal[2]);
+                    self.decal(&r, az, el, &[(0., -1.6), (0., 1.4)], 2.8, pupils[coat]);
+                    self.decal(&r, az, el, &[(-0.9, 1.4), (-0.9, 1.4)], 0.72, 0xfffcf6);
+                } else {
+                    self.decal(&r, az, el, &[(0., -1.6), (0., 1.6)], 2., pupils[coat]);
+                }
             }
             self.decal(
                 &r,
@@ -574,49 +955,46 @@ impl Canvas {
                 if lid > 0.5 { lids[coat] } else { pal[2] },
             );
         }
-        // Layered mouth cavity, tongue and tiny pale fangs instead of a flat red V.
-        if p[55] > 0.03 {
-            let m = p[55].clamp(0., 1.15);
-            let w = 2.8 + 5.2 * m.min(1.).sqrt();
-            let d = 6.25 * m;
-            for k in -4..=4 {
-                let t = k as f32 / 4.;
-                let half = w * (1. - t * t).max(0.).sqrt();
-                self.decal(
-                    &r,
-                    0.,
-                    -0.30,
-                    &[(-half, 1. + t * d), (half, 1. + t * d)],
-                    0.82,
-                    0x250f14,
-                );
-            }
-            self.decal(
-                &r,
-                0.,
-                -0.30,
-                &[(-w * 0.45, 1. - d * 0.63), (w * 0.45, 1. - d * 0.63)],
-                1.35,
-                pal[5],
-            );
-            if m > 0.30 {
+        // Original upstream mouth geometry: asymmetric cavity, tongue and two tiny fangs.
+        let m = p[55].clamp(0., 1.15);
+        if m > 0.03 {
+            let b = 2.8 + 5.2 * m.min(1.).sqrt();
+            let depth = 12.5 * m;
+            let cavity: [(f32, f32); 30] = std::array::from_fn(|i| {
+                let a = i as f32 * TAU / 30.;
+                let (s, c) = a.sin_cos();
+                (
+                    c * b * if s < 0. { 1. - 0.1 * s * s } else { 1. },
+                    3.2 - 1.6 * m + s * if s > 0. { 2.2 * m } else { depth },
+                )
+            });
+            let tongue: [(f32, f32); 26] = std::array::from_fn(|i| {
+                let a = i as f32 * TAU / 26.;
+                let (s, c) = a.sin_cos();
+                (
+                    c * b * 0.62,
+                    3.2 - 1.6 * m - depth * 0.72 + s * depth * if s > 0. { 0.26 } else { 0.2 },
+                )
+            });
+            self.face_fill(&r, 0., -0.3, &cavity, pal[5]);
+            self.face_fill(&r, 0., -0.3, &tongue, 0xec818b);
+            if m > 0.17 {
                 for side in [-1., 1.] {
-                    self.decal(
+                    self.face_fill(
                         &r,
                         0.,
-                        -0.30,
+                        -0.3,
                         &[
-                            (side * w * 0.62, 1. + d * 0.76),
-                            (side * w * 0.54, 1. + d * 0.34),
+                            (side * b * 0.74, 3.2 - 0.5 * m),
+                            (side * b * 0.34, 3.2 + 0.3 * m),
+                            (side * b * 0.52, 3.2 - 4.2 * m),
                         ],
-                        0.75,
-                        0xf6f6f3,
+                        0xfff6e8,
                     );
                 }
             }
         }
         let h = self.scr(r.head);
-        let top = self.scr(r.ears[0][1]);
         let phase = p[69].rem_euclid(1.);
         if p[60] > 0.01 {
             for j in 0..3 {
@@ -639,24 +1017,114 @@ impl Canvas {
                 }
             }
         }
-        if p[66] > 0.05 {
-            let q = V(h.0, top.1 - 9. * scale, 0.);
-            let mut pts: Vec<V> = (0..24)
-                .map(|i| {
-                    let a = i as f32 * TAU / 24.;
-                    q + V(a.cos() * 18., a.sin() * 7., 0.) * scale
-                })
-                .collect();
-            // Tiny downward speech pointer near the cat, rounded cream sticker backing.
-            pts.insert(7, q + V(-4., 11., 0.) * scale);
-            self.sticker(&pts, 0xf6f6f3, p[66], 1.3 * scale, false);
-            self.text(
-                "MEOW!",
-                q.0 - 13.8 * scale,
-                q.1 - 2.5 * scale,
-                0.84 * scale,
-                0x353533,
+        if p[66] > 0.01 {
+            let loud = p[67].clamp(0., 1.);
+            let amp = p[66].clamp(0., 1.);
+            let k = (0.72 + 0.28 * loud) * (0.35 + 0.65 * amp) * scale;
+            let glyphs: [(f32, &[&[(f32, f32)]]); 5] = [
+                (
+                    10.6,
+                    &[&[(0.2, 10.3), (0.9, 0.1), (4.7, 6.6), (8.5, -0.3), (9.5, 10.)]],
+                ),
+                (
+                    6.6,
+                    &[
+                        &[(6.3, 0.2), (0.5, 0.), (0., 9.8), (6.6, 10.1)],
+                        &[(-0.3, 5.1), (5.3, 4.6)],
+                    ],
+                ),
+                (
+                    9.4,
+                    &[&[
+                        (5.4, -0.2),
+                        (1.5, 0.9),
+                        (-0.1, 5.2),
+                        (1.8, 9.4),
+                        (5.2, 10.1),
+                        (8.8, 8.),
+                        (9.3, 4.),
+                        (7.3, 0.6),
+                        (4., 0.1),
+                        (5.4, -0.2),
+                    ]],
+                ),
+                (
+                    12.,
+                    &[&[(0., -0.2), (2.8, 10.1), (6., 2.6), (8.9, 9.8), (12.1, -0.6)]],
+                ),
+                (
+                    1.2,
+                    &[&[(0.9, -0.9), (0.4, 6.3)], &[(0.1, 9.7), (0.4, 10.)]],
+                ),
+            ];
+            let chars = if loud > 0.5 { 5 } else { 4 };
+            let width = glyphs[..chars].iter().map(|g| g.0 + 3.1).sum::<f32>() - 3.1;
+            let rx = (width * 0.5 + 10.5) * k;
+            let ry = 13.6 * k;
+            let q = V(
+                (h.0 + r.ax[2].0 / 0.8 * 1.5 * 24. * scale)
+                    .clamp(rx + 4., (n as f32 - rx - 4.).max(rx + 4.)),
+                (h.1 - (53.5 + 4. * loud) * scale)
+                    .clamp(ry + 4.5, (n as f32 - ry - 4.).max(ry + 4.5)),
+                0.,
             );
+            let seed = p[68] * 31.;
+            let shape: [V; 42] = std::array::from_fn(|i| {
+                let a = i as f32 * TAU / 42.;
+                let (s, c) = a.sin_cos();
+                let w = 1.
+                    + 0.045
+                        * (0.5 * (2. * a + seed).sin()
+                            + 0.35 * (3. * a + seed * 1.7).sin()
+                            + 0.18 * (5. * a + seed * 2.3).sin());
+                q + V(
+                    c.signum() * c.abs().powf(0.86) * rx * w,
+                    s.signum() * s.abs().powf(0.86) * ry * w,
+                    0.,
+                )
+            });
+            self.sticker(&shape, 0xffffff, amp, 0.8 * scale, false);
+            for i in 0..shape.len() {
+                self.stroke(
+                    shape[i],
+                    shape[(i + 1) % shape.len()],
+                    1.05 * k,
+                    0x302b2a,
+                    amp,
+                    false,
+                );
+            }
+            // two small thought-bubble puffs lead toward the head.
+            for j in 0..2 {
+                let u = 0.36 + 0.25 * j as f32;
+                let center = q.mix(h, u);
+                let radius = (4.5 - 1.3 * j as f32) * k;
+                self.stroke(center, center, radius + 0.7 * k, 0x302b2a, amp, false);
+                self.stroke(center, center, radius, 0xffffff, amp, false);
+            }
+            let jitter = [(-7f32, 0.7), (4., -0.8), (-3., 0.5), (6., -0.3), (9., -0.9)];
+            let mut x = q.0 - width * k / 2.;
+            for i in 0..chars {
+                let (gw, strokes) = glyphs[i];
+                let (rot, jy) = jitter[i];
+                let a = (rot + 1.6 * (seed + i as f32).sin()).to_radians();
+                let (s, c) = a.sin_cos();
+                let map = |v: (f32, f32)| {
+                    let xx = v.0 - gw / 2.;
+                    let yy = v.1 - 5.;
+                    V(
+                        x + gw * k / 2. + (xx * c - yy * s) * k,
+                        q.1 + (jy + xx * s + yy * c) * k,
+                        0.,
+                    )
+                };
+                for stroke in strokes {
+                    for pair in stroke.windows(2) {
+                        self.stroke(map(pair[0]), map(pair[1]), 1.12 * k, 0x191818, amp, false);
+                    }
+                }
+                x += (gw + 3.1) * k;
+            }
         }
         if p[56] > 0.1 {
             for i in 0..8 {

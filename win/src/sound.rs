@@ -53,7 +53,7 @@ impl Sound {
             pos += n
         }
         let rate = (22050.
-            * [1.06, 0.88, 1.04, 1.08, 0.96][o.coat]
+            * [1.06, 0.88, 1.04, 1.08, 0.96, 1.02, 0.91, 1.10][o.coat.min(7)]
             * pitch.clamp(0.65, 1.5)
             * (1.0 + ((self.seq % 5) as f32 - 2.) * 0.006)) as u32;
         let n = data.len() as u32;
