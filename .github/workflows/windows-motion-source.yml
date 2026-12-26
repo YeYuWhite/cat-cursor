@@ -1,0 +1,20 @@
+name: Bake upstream pose reference
+on:
+  push:
+    branches: [windows-rust]
+    paths: ['win/tools/authoring/**', 'win/tools/bake-poses.sh', '.github/workflows/windows-motion-source.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  poses:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash win/tools/bake-poses.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rig-channels
+          path: win/assets/poses.bin
+          retention-days: 7
