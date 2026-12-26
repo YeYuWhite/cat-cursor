@@ -1,14 +1,5 @@
 use crate::brain::Options;
 use std::ptr::null_mut;
-use windows::Win32::{
-    Media::Audio::{
-        eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
-        MMDeviceEnumerator,
-    },
-    System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    },
-};
 use windows_sys::Win32::Media::Audio::{
     PlaySoundW, SND_ASYNC, SND_LOOP, SND_MEMORY, SND_NODEFAULT,
 };
@@ -17,20 +8,13 @@ pub struct Sound {
     buf: Vec<u8>,
     pub looping: bool,
     seq: usize,
-    endpoint: Option<IAudioEndpointVolume>,
-    initialized: bool,
-    last_level: Option<(i32, bool)>,
 }
 impl Sound {
     pub fn new() -> Self {
-        let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         Self {
             buf: vec![],
             looping: false,
             seq: 0,
-            endpoint: None,
-            initialized: ok,
-            last_level: None,
         }
     }
     pub fn stop(&mut self) {
@@ -39,7 +23,7 @@ impl Sound {
         }
         self.looping = false;
     }
-    pub fn cue(&mut self, name: &str, o: Options) -> bool {
+    pub fn cue(&mut self, name: &str, o: Options, pitch: f32) -> bool {
         self.stop();
         if !o.sound || o.volume == 0 {
             return true;
@@ -70,6 +54,7 @@ impl Sound {
         }
         let rate = (22050.
             * [1.06, 0.88, 1.04, 1.08, 0.96][o.coat]
+            * pitch.clamp(0.65, 1.5)
             * (1.0 + ((self.seq % 5) as f32 - 2.) * 0.006)) as u32;
         let n = data.len() as u32;
         self.buf.clear();
@@ -86,51 +71,38 @@ impl Sound {
         self.buf.extend(16u16.to_le_bytes());
         self.buf.extend(b"data");
         self.buf.extend(n.to_le_bytes());
-        for x in data.chunks_exact(2) {
+        let samples = data.len() / 2;
+        let fade = (rate as usize / 200).min(samples / 2).max(1);
+        for (i, x) in data.chunks_exact(2).enumerate() {
             let v = i16::from_le_bytes([x[0], x[1]]);
+            let envelope =
+                (i.min(samples.saturating_sub(i + 1)).min(fade) as f32 / fade as f32).clamp(0., 1.);
             self.buf
-                .extend(((v as i32 * o.volume as i32 / 100) as i16).to_le_bytes());
+                .extend(((v as f32 * o.volume as f32 / 100. * envelope) as i16).to_le_bytes());
         }
         self.looping = matches!(name, "purr" | "rub" | "roll" | "sleep");
         let flags =
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT | if self.looping { SND_LOOP } else { 0 };
         unsafe { PlaySoundW(self.buf.as_ptr().cast(), null_mut(), flags) != 0 }
     }
-    pub fn poll(&mut self) -> bool {
-        unsafe {
-            if self.endpoint.is_none() {
-                self.endpoint = (|| {
-                    let e: IMMDeviceEnumerator =
-                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-                    e.GetDefaultAudioEndpoint(eRender, eMultimedia)
-                        .ok()?
-                        .Activate(CLSCTX_ALL, None)
-                        .ok()
-                })();
-                self.last_level = None;
-            }
-            let Some(v) = self.endpoint.as_ref() else {
-                return false;
-            };
-            match (v.GetMasterVolumeLevelScalar(), v.GetMute()) {
-                (Ok(n), Ok(m)) => {
-                    let cur = ((n * 1000.).round() as i32, m.as_bool());
-                    self.last_level.replace(cur).is_some_and(|p| p != cur)
-                }
-                _ => {
-                    self.endpoint = None;
-                    false
-                }
-            }
-        }
-    }
 }
 impl Drop for Sound {
     fn drop(&mut self) {
         self.stop();
-        self.endpoint.take();
-        if self.initialized {
-            unsafe { CoUninitialize() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn embedded_audio_bank_is_complete() {
+        let mut pos = 0;
+        for _ in 0..14 {
+            let n = u32::from_le_bytes(BANK[pos..pos + 4].try_into().unwrap()) as usize;
+            assert!(n > 400 && n % 2 == 0);
+            pos += 4 + n;
         }
+        assert_eq!(pos, BANK.len());
     }
 }

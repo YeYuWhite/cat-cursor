@@ -7,6 +7,8 @@ pub struct Canvas {
     d: Vec<f32>,
     z: Vec<f32>,
     part: Vec<u8>,
+    head_dist: Vec<f32>,
+    ear_dist: Vec<f32>,
     s: f32,
     cx: f32,
     cy: f32,
@@ -29,6 +31,8 @@ impl Canvas {
             d: vec![10.; n * n],
             z: vec![-1000.; n * n],
             part: vec![0; n * n],
+            head_dist: vec![999.; n * n],
+            ear_dist: vec![999.; n * n],
             s: 1.,
             cx: 0.,
             cy: 0.,
@@ -83,6 +87,11 @@ impl Canvas {
                 let q = (u * u * m + 2. * u * v * k + v * v * l).max(0.);
                 let d = (q.sqrt() - 1.) * rr;
                 let n = j * self.n + i;
+                if id == 6 {
+                    self.head_dist[n] = self.head_dist[n].min(d)
+                } else if id == 7 || id == 8 {
+                    self.ear_dist[n] = self.ear_dist[n].min(d)
+                }
                 if d < self.d[n] {
                     self.d[n] = d
                 }
@@ -121,6 +130,112 @@ impl Canvas {
                 let al = (r + 0.5 - d).clamp(0., 1.) * opacity;
                 if al > 0. {
                     self.px[n] = over(rgba(color, al), self.px[n])
+                }
+            }
+        }
+    }
+    fn band(
+        &mut self,
+        center: V,
+        tangent: V,
+        up_hint: V,
+        radius: f32,
+        arc: f32,
+        width: f32,
+        color: u32,
+        id: u8,
+    ) {
+        let t = tangent.norm();
+        let up = (up_hint - t * up_hint.dot(t)).norm();
+        let other = t.cross(up);
+        if up.len() < 0.1 {
+            return;
+        }
+        let mut last = None;
+        for i in 0..=18 {
+            let a = arc * (2. * i as f32 / 18. - 1.);
+            let n = up * a.cos() + other * a.sin();
+            if project(n).2 < 0.03 {
+                last = None;
+                continue;
+            }
+            let q = self.scr(center + n * radius);
+            if let Some(l) = last {
+                self.part_stroke(l, q, width * self.s, color, id, 4. * self.s)
+            }
+            last = Some(q);
+        }
+    }
+    fn part_stroke(&mut self, a: V, b: V, r: f32, c: u32, id: u8, bias: f32) {
+        let (x0, y0, x1, y1) = self.rect(
+            a.0.min(b.0) - r - 1.,
+            a.1.min(b.1) - r - 1.,
+            a.0.max(b.0) + r + 1.,
+            a.1.max(b.1) + r + 1.,
+        );
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let den = (dx * dx + dy * dy).max(0.001);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * self.n + x;
+                if self.part[i] != id {
+                    continue;
+                }
+                let (u, v) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
+                let t = ((u * dx + v * dy) / den).clamp(0., 1.);
+                if self.z[i] > a.2 + (b.2 - a.2) * t + bias {
+                    continue;
+                }
+                let d = (u - t * dx).hypot(v - t * dy);
+                let al = (r + 0.5 - d).clamp(0., 1.);
+                if al > 0. {
+                    self.px[i] = over(rgba(c, al), self.px[i]);
+                }
+            }
+        }
+    }
+    /// Small anti-aliased closed sticker shape, used by depth-aware comic effects.
+    fn sticker(&mut self, pts: &[V], color: u32, opacity: f32, outline: f32, back: bool) {
+        if pts.len() < 3 || opacity <= 0.01 {
+            return;
+        }
+        let minx = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let maxx = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let miny = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let maxy = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        let (x0, y0, x1, y1) = self.rect(
+            minx - outline - 1.,
+            miny - outline - 1.,
+            maxx + outline + 1.,
+            maxy + outline + 1.,
+        );
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * self.n + x;
+                if back && self.d[i] <= 3.2 * self.s {
+                    continue;
+                }
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut inside = false;
+                let mut dist = f32::INFINITY;
+                for j in 0..pts.len() {
+                    let a = pts[j];
+                    let b = pts[(j + 1) % pts.len()];
+                    if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0
+                    {
+                        inside = !inside
+                    }
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let t = ((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy).max(0.001);
+                    let t = t.clamp(0., 1.);
+                    dist = dist.min((px - a.0 - t * dx).hypot(py - a.1 - t * dy));
+                }
+                let d = if inside { -dist } else { dist };
+                let a = (outline + 0.5 - d).clamp(0., 1.) * opacity;
+                if a > 0. {
+                    self.px[i] = over(rgba(0xf6f6f3, a), self.px[i]);
+                    let b = (0.5 - d).clamp(0., 1.) * opacity;
+                    self.px[i] = over(rgba(color, b), self.px[i]);
                 }
             }
         }
@@ -180,6 +295,8 @@ impl Canvas {
         self.d.fill(999.);
         self.z.fill(-1000.);
         self.part.fill(255);
+        self.head_dist.fill(999.);
+        self.ear_dist.fill(999.);
         self.s = scale;
         self.cx = n as f32 * 0.5;
         self.cy = n as f32 * 0.5 + 33.6 * scale;
@@ -248,7 +365,17 @@ impl Canvas {
         }
         let out = 3.1 * scale;
         for i in 0..n * n {
-            let d = self.d[i];
+            // Smooth only the head-to-ear union. Separate fields preserve the pointed tips
+            // and keep the muzzle/body/feet outline and depth data unchanged.
+            let (h, e) = (self.head_dist[i], self.ear_dist[i]);
+            let k = 5.8 * scale;
+            let smooth_distance = if h.min(e) < out + k && (h - e).abs() < k {
+                let x = k - (h - e).abs();
+                h.min(e) - x * x / (4. * k)
+            } else {
+                h.min(e)
+            };
+            let d = self.d[i].min(smooth_distance);
             if d > out + 0.6 {
                 continue;
             }
@@ -259,6 +386,7 @@ impl Canvas {
                 && i > n
                 && self.part[i - n] != id
                 && self.part[i - n] != 255
+                && !((6..=8).contains(&id) && (6..=8).contains(&self.part[i - n]))
                 && (self.z[i] - self.z[i - n]).abs() > 2. * scale;
             b = over(
                 rgba(if rim { pal[1] } else { color }, (0.5 - d).clamp(0., 1.)),
@@ -299,91 +427,236 @@ impl Canvas {
             }
         }
         if coat == 1 || coat == 4 {
-            for side in [-1., 1.] {
-                for j in 0..3 {
-                    let az = side * (0.39 + j as f32 * 0.27);
-                    self.decal(
-                        &r,
-                        az,
-                        0.7,
-                        &[(-0.5, 4.5), (0., 1.), (side * 1., -2.)],
-                        1.05,
+            let tangent = |a: V, b: V, c: V, t: f32| {
+                V::quad(a, b, c, (t + 0.05).min(1.)) - V::quad(a, b, c, (t - 0.05).max(0.))
+            };
+            for (t, arc, width) in [
+                (0., 1.5, 1.9),
+                (0.24, 1.95, 2.1),
+                (0.49, 1.5, 2.1),
+                (0.74, 1.95, 2.1),
+                (0.98, 1.45, 1.9),
+            ] {
+                let pos = V::quad(r.pelvis, r.mid, r.chest, t);
+                let tan = tangent(r.pelvis, r.mid, r.chest, t);
+                let up = V(0., 1., 0.);
+                self.band(
+                    pos,
+                    tan,
+                    up,
+                    14.7 + r.up * (4. - 2. * t),
+                    arc,
+                    width,
+                    pal[3],
+                    0,
+                );
+            }
+            for (i, l) in r.leg.iter().enumerate() {
+                let ctrl = l[1] * 1.7 - (l[0] + l[2]) * 0.35;
+                let outward = r.ax[0] * (if i % 2 == 0 { 1. } else { -1. }) + r.ax[2] * 0.35;
+                let rr = if i < 2 { 7.4 } else { 8.6 + 3.4 * r.up };
+                for t in [0.56, 0.86] {
+                    self.band(
+                        V::quad(l[0], ctrl, l[2], t),
+                        tangent(l[0], ctrl, l[2], t),
+                        outward,
+                        rr + (5.1 - rr) * t,
+                        1.35,
+                        1.35,
                         pal[3],
-                    )
+                        i as u8 + 1,
+                    );
                 }
             }
-            for j in [3usize, 6, 9, 11] {
-                let v = self.scr(r.tail[j]);
-                for y in ((v.1 - 3. * scale).max(0.) as usize)
-                    ..((v.1 + 3. * scale).min(n as f32) as usize)
-                {
-                    for x in ((v.0 - 2. * scale).max(0.) as usize)
-                        ..((v.0 + 2. * scale).min(n as f32) as usize)
-                    {
-                        if self.part[y * n + x] == 5 {
-                            self.px[y * n + x] = rgba(pal[3], 1.)
+            for t in [2.5f32, 4.7, 6.9, 9.1] {
+                let k = t.floor() as usize;
+                self.band(
+                    r.tail[k].mix(r.tail[k + 1], t - k as f32),
+                    r.tail[k + 1] - r.tail[k],
+                    V(0., 0.3746, 0.9272),
+                    4.5 - 2.8 * t / 12.,
+                    1.75,
+                    1.25,
+                    pal[3],
+                    5,
+                );
+            }
+            for j in 11..=12 {
+                let q = self.scr(r.tail[j]);
+                self.part_stroke(q, q, 2.3 * scale, pal[3], 5, 5. * scale);
+            }
+            for side in [-1., 1.] {
+                for (az, el, az2, el2, hw) in [
+                    (side * 0.98, 0.02, side * 1.5, -0.25, 1.25),
+                    (side * 0.94, -0.42, side * 1.42, -0.95, 1.2),
+                    (side * 0.36, 1.85, side * 0.42, 2.75, 1.5),
+                    (side * 0.27, 0.68, side * 0.3, 1.5, 1.5),
+                ] {
+                    let mut last = None;
+                    for k in 0..=12 {
+                        let u = k as f32 / 12.;
+                        let a = az + (az2 - az) * u;
+                        let e = el + (el2 - el) * u;
+                        let v = V(
+                            26. * a.sin(),
+                            20. * a.cos() * e.sin(),
+                            21.5 * a.cos() * e.cos(),
+                        );
+                        let nn = r.ax[0] * (v.0 / 676.)
+                            + r.ax[1] * (v.1 / 400.)
+                            + r.ax[2] * (v.2 / 462.25);
+                        if project(nn).2 <= 0.001 {
+                            last = None;
+                            continue;
                         }
+                        let q = self.scr(r.hp(v.0, v.1, v.2));
+                        if let Some(l) = last {
+                            self.part_stroke(l, q, hw * scale, pal[3], 6, 2. * scale)
+                        }
+                        last = Some(q);
                     }
                 }
             }
-        }
-        for side in [-1., 1.] {
-            let points: [(f32, f32); 33] = std::array::from_fn(|i| {
-                let a = TAU * i as f32 / 32.;
-                (
-                    a.cos() * 5.6,
-                    a.sin() * 5.6 * p[49].clamp(0.03, 1.) + p[52] * 2. * a.cos().powi(2),
-                )
-            });
-            self.decal(
-                &r,
-                side * 0.485 + p[50] * 0.09,
-                0.12 + p[51] * 0.09,
-                &points,
-                0.95,
-                pal[2],
-            );
-            if (coat == 1 || coat >= 3) && p[49] > 0.4 {
-                self.decal(
-                    &r,
-                    side * 0.485,
-                    0.12,
-                    &[(0., -2.), (0., 2.)],
-                    0.9,
-                    0x243039,
-                )
+            if p[56] < 0.7 {
+                self.decal(&r, 0., 0.76, &[(0., -2.), (0., 4.)], 1.3, pal[3]);
             }
         }
-        if p[55] > 0.05 {
+        for side in [-1., 1.] {
+            let open = p[49].clamp(0., 1.25);
+            let happy = p[52].clamp(0., 1.);
+            let dizzy = p[53].clamp(0., 1.);
+            let lid = happy.max(1. - smooth(0.3, 0.55, open));
+            let lids = [0xeab73c, 0x4a1f06, 0xeab73c, 0x3d3a35, 0x2a2d33];
+            let pupils = [0, 0x1d0d04, 0, 0x162e47, 0x1b1e22];
+            let az = side * 0.485 + p[50].clamp(-1., 1.) * 0.09;
+            let el = 0.12 + p[51].clamp(-1., 1.) * 0.09;
+            if dizzy > 0.5 {
+                let pts: [(f32, f32); 31] = std::array::from_fn(|i| {
+                    let u = i as f32 / 30.;
+                    let a = u * TAU * 2.15 + p[54] * side;
+                    let d = 6.1 * (0.06 + 0.94 * u);
+                    (d * a.cos() * side, d * a.sin())
+                });
+                self.decal(&r, az, el, &pts, 0.88, lids[coat]);
+                continue;
+            }
+            let v = open.min(1.);
+            let mut top = if v > 0.12 {
+                0.3 + 0.7 * (v - 0.12) / 0.88
+            } else {
+                -0.5 + 0.8 * v / 0.12
+            };
+            let mut bot = -0.5 - 0.5 * (v / 0.3).min(1.);
+            if open > 1. {
+                top = open;
+                bot = -open;
+            }
+            top = top + (0.62 - top) * happy;
+            bot = bot + (0.62 - bot) * happy;
+            let yoff = (1.2 * (1. - v)) * (1. - happy) - 2. * happy;
+            let rr = 5.6 * (1. - 0.5 * dizzy);
+            let pts: [(f32, f32); 33] = std::array::from_fn(|i| {
+                let a = TAU * i as f32 / 32.;
+                (
+                    a.cos() * rr * (1. + 0.04 * happy.max(1. - v)),
+                    yoff + rr * (if a.sin() > 0. { top } else { -bot }) * a.sin(),
+                )
+            });
+            if pupils[coat] != 0 && lid <= 0.5 {
+                self.decal(&r, az, el, &[(0., -1.6), (0., 1.6)], 2., pupils[coat]);
+            }
+            self.decal(
+                &r,
+                az,
+                el,
+                &pts,
+                0.95 * (1. + 0.12 * happy),
+                if lid > 0.5 { lids[coat] } else { pal[2] },
+            );
+        }
+        // Layered mouth cavity, tongue and tiny pale fangs instead of a flat red V.
+        if p[55] > 0.03 {
+            let m = p[55].clamp(0., 1.15);
+            let w = 2.8 + 5.2 * m.min(1.).sqrt();
+            let d = 6.25 * m;
+            for k in -4..=4 {
+                let t = k as f32 / 4.;
+                let half = w * (1. - t * t).max(0.).sqrt();
+                self.decal(
+                    &r,
+                    0.,
+                    -0.30,
+                    &[(-half, 1. + t * d), (half, 1. + t * d)],
+                    0.82,
+                    0x250f14,
+                );
+            }
             self.decal(
                 &r,
                 0.,
-                -0.28,
-                &[(-2.2, 0.), (0., -2.5 * p[55]), (2.2, 0.)],
+                -0.30,
+                &[(-w * 0.45, 1. - d * 0.63), (w * 0.45, 1. - d * 0.63)],
                 1.35,
                 pal[5],
-            )
+            );
+            if m > 0.30 {
+                for side in [-1., 1.] {
+                    self.decal(
+                        &r,
+                        0.,
+                        -0.30,
+                        &[
+                            (side * w * 0.62, 1. + d * 0.76),
+                            (side * w * 0.54, 1. + d * 0.34),
+                        ],
+                        0.75,
+                        0xf6f6f3,
+                    );
+                }
+            }
         }
         let h = self.scr(r.head);
         let top = self.scr(r.ears[0][1]);
-        if p[60] > 0.15 {
-            let k = ((p[69] * 1.8).fract() + 1.).fract();
-            self.text(
-                "Z",
-                h.0 + 12. * scale,
-                top.1 - 9. * scale - k * 7. * scale,
-                scale,
-                0x9ca9c4,
-            )
+        let phase = p[69].rem_euclid(1.);
+        if p[60] > 0.01 {
+            for j in 0..3 {
+                let u = (phase + j as f32 / 3.).fract();
+                let a = smooth(0., 0.18, u) * (1. - smooth(0.72, 1., u)) * p[60];
+                if a < 0.03 {
+                    continue;
+                }
+                let sz = (2.4 + 3. * u) * scale;
+                let q = h + V(
+                    (17. + 17. * u + 2.2 * (u * 7.).sin()) * scale,
+                    (-20. - 30. * u) * scale,
+                    0.,
+                );
+                let pts = [(-0.8, -1.), (0.8, -1.), (-0.8, 1.), (0.8, 1.)];
+                for pair in pts.windows(2) {
+                    let at = |p: (f32, f32)| q + V(p.0, p.1, 0.) * sz;
+                    self.stroke(at(pair[0]), at(pair[1]), 1.8 * scale, 0xf6f6f3, a, false);
+                    self.stroke(at(pair[0]), at(pair[1]), 0.8 * scale, 0x3a3a3a, a, false);
+                }
+            }
         }
-        if p[66] > 0.15 {
+        if p[66] > 0.05 {
+            let q = V(h.0, top.1 - 9. * scale, 0.);
+            let mut pts: Vec<V> = (0..24)
+                .map(|i| {
+                    let a = i as f32 * TAU / 24.;
+                    q + V(a.cos() * 18., a.sin() * 7., 0.) * scale
+                })
+                .collect();
+            // Tiny downward speech pointer near the cat, rounded cream sticker backing.
+            pts.insert(7, q + V(-4., 11., 0.) * scale);
+            self.sticker(&pts, 0xf6f6f3, p[66], 1.3 * scale, false);
             self.text(
                 "MEOW!",
-                h.0 - 14. * scale,
-                top.1 - 11. * scale,
-                scale,
-                0xeab73c,
-            )
+                q.0 - 13.8 * scale,
+                q.1 - 2.5 * scale,
+                0.84 * scale,
+                0x353533,
+            );
         }
         if p[56] > 0.1 {
             for i in 0..8 {
@@ -425,80 +698,143 @@ impl Canvas {
                 )
             }
         }
-        if p[61] > 0.1 || p[62] > 0.1 {
-            for j in 0..3 {
-                let a = j as f32 * TAU / 3. + p[69] * TAU;
-                let q = V(
-                    h.0 + a.cos() * 20. * scale,
-                    top.1 - 4. * scale + a.sin() * 5. * scale,
-                    0.,
-                );
-                if p[61] > 0.1 {
-                    let heart = |t: f32| {
-                        V(
-                            t.sin().powi(3),
-                            -(13. * t.cos()
-                                - 5. * (2. * t).cos()
-                                - 2. * (3. * t).cos()
-                                - (4. * t).cos())
-                                / 16.,
-                            0.,
-                        ) * 4.
-                            * scale
-                    };
-                    for k in 0..20 {
-                        self.stroke(
-                            q + heart(k as f32 * TAU / 20.),
-                            q + heart((k + 1) as f32 * TAU / 20.),
-                            0.65 * scale,
-                            0xeab73c,
-                            p[61],
-                            false,
-                        );
+        // Original design separates floating golden hearts (purr) from orbiting dizzy stars.
+        if p[65] > 0.01 {
+            let body = self.scr(r.chest.mix(r.head, 0.15));
+            for side in [-1., 1.] {
+                for j in 0..3 {
+                    let u = (phase * 2. + j as f32 / 3.).fract();
+                    let alpha = smooth(0., 0.25, u) * (1. - smooth(0.55, 1., u)) * p[65];
+                    if alpha < 0.02 {
+                        continue;
                     }
-                    continue;
-                }
-                for k in 0..5 {
-                    let b = k as f32 * TAU / 5. - 1.57;
-                    let c = b + TAU * 2. / 5.;
-                    let u = V(b.cos(), b.sin(), 0.) * 3. * scale;
-                    let w = V(c.cos(), c.sin(), 0.) * 3. * scale;
-                    self.stroke(
-                        q + u,
-                        q + w,
-                        0.75 * scale,
-                        if p[61] > 0.1 { 0xf09b87 } else { 0xeab73c },
-                        p[61].max(p[62]),
-                        false,
-                    )
+                    let radius = (29. + u * 11.) * scale;
+                    let a0 = if side > 0. { 0. } else { std::f32::consts::PI };
+                    for k in 0..8 {
+                        let a = a0 - 0.3 + k as f32 * 0.075;
+                        let b = a + 0.075;
+                        let q =
+                            |a: f32| body + V(a.cos() * radius, a.sin() * radius + 5. * scale, 0.);
+                        self.stroke(q(a), q(b), 0.7 * scale, 0x777777, alpha, false);
+                    }
                 }
             }
         }
+        if p[62] > 0.01 {
+            let strength = p[62];
+            let orbit = 24. * (0.7 + 0.3 * strength);
+            let mut stars: [(V, bool, f32); 5] = std::array::from_fn(|i| {
+                let a = (i as f32 / 5. + phase) * TAU;
+                let center =
+                    r.head + V(a.cos() * orbit, 40. + 1.5 * (2. * a).sin(), a.sin() * orbit);
+                (
+                    self.scr(center),
+                    center.2 < r.head.2,
+                    4.1 * (0.85 + 0.15 * a.sin()) * (0.4 + 0.6 * strength) * scale,
+                )
+            });
+            stars.sort_by(|a, b| a.0 .2.total_cmp(&b.0 .2));
+            for (q, back, sz) in stars {
+                let pts: [V; 10] = std::array::from_fn(|i| {
+                    let a = i as f32 * TAU / 10. - std::f32::consts::FRAC_PI_2;
+                    let d = sz * if i % 2 == 0 { 1. } else { 0.52 };
+                    q + V(a.cos() * d, a.sin() * d, 0.)
+                });
+                self.sticker(&pts, 0xeab73c, (strength * 1.5).min(1.), 1.3 * scale, back);
+            }
+        }
+        if p[61] > 0.01 {
+            for j in 0..3 {
+                let u = (phase + j as f32 / 3.).fract();
+                let a = smooth(0., 0.15, u) * (1. - smooth(0.7, 1., u)) * p[61];
+                if a < 0.02 {
+                    continue;
+                }
+                let side = if j == 1 { -1. } else { 1. };
+                let q = h + V(
+                    side * (22. + 9. * u + 2.5 * (u * 9. + j as f32).sin()),
+                    -14. - 32. * u,
+                    0.,
+                ) * scale;
+                let sz = (2.6 + 2.2 * smooth(0., 0.5, u)) * scale;
+                let rot = 0.16 * (u * 8. + j as f32).sin();
+                let (sin, cos) = rot.sin_cos();
+                let pts: [V; 24] = std::array::from_fn(|i| {
+                    let t = i as f32 * TAU / 24.;
+                    let x = t.sin().powi(3);
+                    let y = -(13. * t.cos()
+                        - 5. * (2. * t).cos()
+                        - 2. * (3. * t).cos()
+                        - (4. * t).cos())
+                        / 16.;
+                    q + V(x * cos - y * sin, x * sin + y * cos, 0.) * sz
+                });
+                self.sticker(&pts, 0xeab73c, a, 1.3 * scale, false);
+            }
+        }
         if bones {
-            for (l, c) in r.leg.iter().zip([0xfd7d57, 0xffb25d, 0x56b6da, 0xc389dd]) {
+            let joint = |this: &mut Canvas, v: V, c: u32| {
+                let q = this.scr(v);
+                this.stroke(q, q, 1.0 * scale, c, 1., false);
+                this.stroke(q, q, 0.45 * scale, 0xf9f9f8, 1., false);
+            };
+            for (l, c) in r.leg.iter().zip([0xfb688c, 0xf08b68, 0x5dd8f2, 0xa68af5]) {
                 for w in l.windows(2) {
-                    self.stroke(self.scr(w[0]), self.scr(w[1]), 1.2 * scale, c, 1., false)
+                    self.stroke(self.scr(w[0]), self.scr(w[1]), 0.65 * scale, c, 1., false)
+                }
+                for &q in l {
+                    joint(self, q, c)
                 }
             }
             for w in r.tail.windows(2) {
-                self.stroke(self.scr(w[0]), self.scr(w[1]), scale, 0x4ab39a, 1., false)
+                self.stroke(
+                    self.scr(w[0]),
+                    self.scr(w[1]),
+                    0.65 * scale,
+                    0xc0a1f4,
+                    1.,
+                    false,
+                )
             }
-            self.stroke(
-                self.scr(r.pelvis),
-                self.scr(r.chest),
-                scale,
-                0xe2cd7a,
-                1.,
-                false,
-            );
-            self.stroke(
-                self.scr(r.chest),
-                self.scr(r.head),
-                scale,
-                0xe2cd7a,
-                1.,
-                false,
-            )
+            for &q in &r.tail {
+                joint(self, q, 0xc0a1f4);
+            }
+            for w in [r.pelvis, r.mid, r.chest, r.head].windows(2) {
+                self.stroke(
+                    self.scr(w[0]),
+                    self.scr(w[1]),
+                    0.72 * scale,
+                    0xe2cd7a,
+                    1.,
+                    false,
+                )
+            }
+            for q in [r.pelvis, r.mid, r.chest, r.head] {
+                joint(self, q, 0xe2cd7a)
+            }
+            for e in &r.ears {
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    self.stroke(
+                        self.scr(e[i]),
+                        self.scr(e[j]),
+                        0.55 * scale,
+                        0x5add9f,
+                        1.,
+                        false,
+                    );
+                }
+                for &q in e {
+                    joint(self, q, 0x5add9f)
+                }
+                self.stroke(
+                    self.scr(e[0].mix(e[2], 0.5)),
+                    self.scr(r.head),
+                    0.55 * scale,
+                    0x5add9f,
+                    1.,
+                    false,
+                );
+            }
         }
     }
     pub fn ppm(&self, path: &std::path::Path) {

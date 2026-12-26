@@ -1,10 +1,12 @@
 # Cat Cursor · Windows (Rust)
 
-[**下载 Windows x64 便携版**](https://github.com/YeYuWhite/cat-cursor/releases/tag/win-v0.1.0) · [中文使用说明](win/README.md) · [实测性能](win/PERFORMANCE.md)
+[**下载 Windows x64 便携版**](https://github.com/YeYuWhite/cat-cursor/releases/tag/win-v0.2.0) · [中文使用说明](win/README.md) · [实测性能](win/PERFORMANCE.md)
 
 解压并双击 **CatCursor.exe**。这是 wxwxOk 的原生 3D 桌面猫咪的非官方 Windows fork；Rust 实现，无需 Mac，不改系统指针。
 
-![Windows 实际渲染](win/media/windows-gallery.png)
+![Windows 原生设置面板与骨架检视器](win/media/windows-app-ui.png)
+
+[四轮验收记录](win/AUDIT.md) · [实际动作与表情](win/media/windows-expressions.png)
 
 <details><summary>原作者的 macOS 版介绍（下方 macOS 下载不适用于 Windows）</summary>
 

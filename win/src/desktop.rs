@@ -1,15 +1,18 @@
 use crate::{
+    audio_worker::Audio,
     brain::{Brain, Options},
     inspector::Inspector,
+    mouse::{self, MouseHook},
+    panel::Panel,
     render::Canvas,
     rig::*,
-    sound::Sound,
+    timing::{refresh_at, Clock},
 };
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -17,7 +20,7 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::GetModuleHandleW,
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-        Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes},
+        Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes, WaitForSingleObject},
     },
     UI::{
         HiDpi::*,
@@ -125,9 +128,6 @@ unsafe fn overlay(name: &str) -> HWND {
         null(),
     )
 }
-// A 16 ms WM_TIMER request can quantize to two 15.625 ms Windows ticks.
-// Do not request a system-wide timer-resolution change.
-const ACTIVE_TICK_MS: u32 = 15;
 const TRAY: u32 = WM_APP + 21;
 pub struct App {
     pub h: HWND,
@@ -139,15 +139,26 @@ pub struct App {
     ds: Surface,
     dp: Vec<u32>,
     dprev: (i32, i32, u8),
-    sound: Sound,
+    sound: Audio,
     oldclip: usize,
     last: Instant,
-    vpoll: Instant,
-    timer: u32,
+    clock: Clock,
+    monitor: HMONITOR,
+    screen_hz: u32,
+    refresh_poll: Instant,
+    z_poll: Instant,
+    last_fg: HWND,
+    right_at: Option<Instant>,
+    button_counts: [u64; 7],
+    input_ready: bool,
+    hook: Option<MouseHook>,
+    last_memory: Instant,
     notify: NOTIFYICONDATAW,
     icon: HICON,
     taskbar: u32,
     pub inspect: Inspector,
+    pub panel: Panel,
+    sandbox_hidden: bool,
     bench: String,
     start: Instant,
     secs: f32,
@@ -156,8 +167,10 @@ pub struct App {
     ok_frames: u64,
     cpu0: u64,
     stats: Vec<(usize, usize)>,
+    perf: crate::perf::Perf,
     raw_ok: bool,
     pub testing: bool,
+    pub qa_instance: bool,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 pub unsafe fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -195,27 +208,131 @@ unsafe fn make_icon(module: HINSTANCE) -> HICON {
     CreateIcon(module, 32, 32, 1, 32, and.as_ptr(), c.px.as_ptr().cast())
 }
 impl App {
-    unsafe fn cadence(&mut self, ms: u32) {
-        if self.timer != ms {
-            KillTimer(self.h, 1);
-            self.timer = ms;
-            if ms > 0 {
-                SetTimer(self.h, 1, ms, None);
+    fn active_hz(&self) -> u32 {
+        if self.o.fps == 0 {
+            self.screen_hz
+        } else {
+            self.o.fps
+        }
+        .clamp(30, 300)
+    }
+    fn pace(&mut self, now: Instant) {
+        let t = if self.b.clip == 6 {
+            Duration::from_millis(90)
+        } else if self.b.clip == 3 {
+            Duration::from_millis(42)
+        } else {
+            Duration::from_secs_f64(
+                1. / if self.b.idle > 0.2 && self.b.clip == 0 {
+                    self.active_hz().min(60)
+                } else {
+                    self.active_hz()
+                } as f64,
+            )
+        };
+        self.clock.schedule(t, now);
+    }
+    unsafe fn keep_above_menu(&mut self, now: Instant) {
+        if !self.o.above_menus || now - self.z_poll < Duration::from_millis(100) {
+            return;
+        }
+        self.z_poll = now;
+        // Only re-assert normal topmost status during menu entry/right-click/bounded interval
+        // or foreground transition. Never change focus, user windows, or security desktop.
+        let fg = GetForegroundWindow();
+        let changed = fg != self.last_fg;
+        self.last_fg = fg;
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        let menu = GetGUIThreadInfo(0, &mut info) != 0
+            && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0;
+        let right = self
+            .right_at
+            .is_some_and(|t| now - t < Duration::from_secs(2));
+        if !(changed || menu || right) {
+            return;
+        }
+        let mut other = GetWindow(self.h, GW_HWNDPREV);
+        let mut obstruction = false;
+        for _ in 0..24 {
+            if other.is_null() {
+                break;
             }
+            if other != self.dot
+                && IsWindowVisible(other) != 0
+                && GetWindowLongPtrW(other, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+            {
+                obstruction = true;
+                break;
+            }
+            other = GetWindow(other, GW_HWNDPREV);
+        }
+        if obstruction {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            if self.o.dot != 0 {
+                SetWindowPos(self.dot, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+    }
+    unsafe fn button(&mut self, kind: u32, p: POINT, wheel: i16) {
+        if !self.o.enabled || self.testing && self.bench != "events" {
+            return;
+        }
+        if !self.testing {
+            let target = WindowFromPoint(p);
+            if target == self.inspect.h || target == self.panel.h {
+                return;
+            }
+        }
+        if kind == 0 || kind > 7 {
+            return;
+        }
+        let was_idle = matches!(self.b.clip, 3 | 5 | 6);
+        if self.testing {
+            self.button_counts[(kind - 1) as usize] += 1;
+        }
+        match kind {
+            1 => self.b.click(8, p.x as f32, p.y as f32),
+            2 => self.b.release(),
+            3 => {
+                self.b.click(9, p.x as f32, p.y as f32);
+                self.right_at = Some(Instant::now());
+            }
+            4 => self.right_at = Some(Instant::now()),
+            5 => self.b.click(10, p.x as f32, p.y as f32),
+            7 => {
+                if self.o.scroll {
+                    self.b.wheel(wheel)
+                }
+            }
+            _ => (),
+        }
+        if was_idle {
+            self.clock
+                .schedule(Duration::from_millis(1), Instant::now());
+        }
+    }
+    pub fn preview_sound(&mut self, c: &'static str, pitch: f32) {
+        if self.o.sound && !self.qa_instance {
+            self.sound.cue(c, self.o, pitch)
         }
     }
     pub unsafe fn show(&mut self) {
         if self.o.enabled {
             ShowWindow(self.h, SW_SHOWNOACTIVATE);
             self.last = Instant::now();
-            self.cadence(ACTIVE_TICK_MS)
+            self.clock
+                .schedule(Duration::from_millis(1), Instant::now())
         } else {
             self.sound.stop();
             ShowWindow(self.h, SW_HIDE);
             ShowWindow(self.dot, SW_HIDE);
-            self.cadence(0)
+            self.clock.cancel()
         }
         self.dprev = (-99999, -99999, 255);
+        self.sound.watch(self.o.enabled && self.o.vol_react);
+        mouse::enable(self.o.enabled && !self.testing && !self.qa_instance);
     }
     unsafe fn tick(&mut self) {
         let now = Instant::now();
@@ -229,7 +346,7 @@ impl App {
         }
         if self.o.enabled {
             let mut p = pt();
-            if self.bench == "idle" {
+            if matches!(self.bench.as_str(), "idle" | "events" | "sleep") {
                 p = POINT { x: 240, y: 240 }
             } else if self.bench == "active" {
                 p = POINT {
@@ -237,20 +354,53 @@ impl App {
                     y: 220 + (70. * (time * 2.).sin()) as i32,
                 }
             }
+            let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+            if monitor != self.monitor || now - self.refresh_poll > Duration::from_secs(2) {
+                (self.monitor, self.screen_hz) = refresh_at(p);
+                self.refresh_poll = now;
+            }
+            // Recover from a missed up message without inventing extra clicks.
+            if !self.testing && GetAsyncKeyState(VK_LBUTTON as i32) >= 0 && self.b.is_pressing() {
+                self.b.release();
+            }
+            self.b.dpi_scale = GetDpiForWindow(self.h).max(96) as f32 / 96.;
             self.b.update(dt, p.x as f32, p.y as f32, self.o);
+            let in_sandbox = (!self.panel.h.is_null()
+                && IsWindowVisible(self.panel.h) != 0
+                && WindowFromPoint(p) == self.panel.h)
+                || self.inspect.playground()
+                    && !self.inspect.h.is_null()
+                    && IsWindowVisible(self.inspect.h) != 0
+                    && WindowFromPoint(p) == self.inspect.h;
+            if in_sandbox {
+                if !self.sandbox_hidden {
+                    ShowWindow(self.h, SW_HIDE);
+                    ShowWindow(self.dot, SW_HIDE);
+                    self.sandbox_hidden = true;
+                }
+                self.clock
+                    .schedule(Duration::from_millis(32), Instant::now());
+                return;
+            } else if self.sandbox_hidden {
+                ShowWindow(self.h, SW_SHOWNOACTIVATE);
+                self.dprev = (-99999, -99999, 255);
+                self.sandbox_hidden = false;
+            }
+            self.keep_above_menu(now);
             if self.oldclip != self.b.clip && self.sound.looping {
                 self.sound.stop()
             }
             self.oldclip = self.b.clip;
             if let Some(cue) = self.b.audio.take() {
-                if self.o.sound {
-                    self.sound.cue(cue, self.o);
+                if self.o.sound && !self.qa_instance {
+                    self.sound.cue(cue, self.o, self.b.audio_pitch);
                 }
             }
-            if self.o.vol_react && self.vpoll.elapsed().as_millis() > 500 {
-                self.vpoll = now;
-                if self.sound.poll() {
-                    self.b.force(15)
+            if self.o.vol_react {
+                if let Some((v, m)) = self.sound.poll() {
+                    if !self.testing && !self.qa_instance {
+                        self.b.volume(v, m);
+                    }
                 }
             }
             let dpi = GetDpiForWindow(self.h).max(96) as f32 / 96.;
@@ -273,46 +423,61 @@ impl App {
                 self.ok_frames += 1
             }
             if (p.x, p.y, self.o.dot) != self.dprev {
+                let old_style = self.dprev.2;
                 self.dprev = (p.x, p.y, self.o.dot);
                 if self.o.dot == 0 {
                     ShowWindow(self.dot, SW_HIDE);
                 } else {
-                    let ds = 24usize;
-                    for j in 0..ds {
-                        for i in 0..ds {
-                            let d = (i as f32 - 11.5).hypot(j as f32 - 11.5);
-                            self.dp[j * ds + i] = if self.o.dot == 1 {
-                                if d < 1.6 {
-                                    0xffeab73c
-                                } else if d < 2.6 {
-                                    0xed262626
+                    if old_style != self.o.dot {
+                        let ds = 24usize;
+                        for j in 0..ds {
+                            for i in 0..ds {
+                                let d = (i as f32 - 11.5).hypot(j as f32 - 11.5);
+                                self.dp[j * ds + i] = if self.o.dot == 1 {
+                                    if d < 1.6 {
+                                        0xffeab73c
+                                    } else if d < 2.6 {
+                                        0xed262626
+                                    } else {
+                                        0
+                                    }
+                                } else if d < 2.5 {
+                                    0xffff6e56
+                                } else if d < 8. {
+                                    let a = ((8. - d) * 12.) as u32;
+                                    (a << 24) | (a << 16)
                                 } else {
                                     0
                                 }
-                            } else if d < 2.5 {
-                                0xffff6e56
-                            } else if d < 8. {
-                                let a = ((8. - d) * 12.) as u32;
-                                (a << 24) | (a << 16)
-                            } else {
-                                0
                             }
                         }
+                        self.ds.present(self.dot, &self.dp, p.x - 12, p.y - 12);
+                        ShowWindow(self.dot, SW_SHOWNOACTIVATE);
+                    } else {
+                        SetWindowPos(
+                            self.dot,
+                            null_mut(),
+                            p.x - 12,
+                            p.y - 12,
+                            0,
+                            0,
+                            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
                     }
-                    self.ds.present(self.dot, &self.dp, p.x - 12, p.y - 12);
-                    ShowWindow(self.dot, SW_SHOWNOACTIVATE);
                 }
             }
-            self.cadence(if self.b.clip == 6 {
-                90
-            } else if self.b.clip == 3 {
-                42
-            } else {
-                ACTIVE_TICK_MS
-            });
+            if self.testing {
+                self.perf.observe(now);
+            }
+            self.pace(Instant::now());
         }
-        if self.testing {
+        if self.testing && now - self.last_memory >= Duration::from_millis(100) {
             self.stats.push(mem());
+            self.last_memory = now;
+        }
+        if self.testing && !self.o.enabled {
+            self.clock
+                .schedule(Duration::from_millis(500), Instant::now());
         }
     }
     unsafe fn finish(&mut self) {
@@ -356,6 +521,8 @@ impl App {
             false
         };
         r.pop();
+        r.push_str(&self.perf.summary());
+        r.push_str(&format!(",\"target_hz\":{},\"monitor_hz\":{},\"high_res_timer\":{},\"hook_ready\":{},\"input_ready\":{},\"button_counts\":{:?}",self.active_hz(),self.screen_hz,self.clock.high_res,self.hook.is_some(),self.input_ready,self.button_counts));
         r.push_str(&format!(
             ",\"opaque_pixel_click_through\":{},\"ending_action\":{}{}",
             screen_test, self.b.clip, "}"
@@ -381,23 +548,10 @@ impl App {
         let m = raw.data.mouse;
         let f = m.Anonymous.Anonymous;
         let p = pt();
-        if f.usButtonFlags & 1 != 0 {
-            self.b.click(8, p.x as f32, p.y as f32)
-        }
-        if f.usButtonFlags & 4 != 0 {
-            self.b.click(9, p.x as f32, p.y as f32)
-        }
-        if f.usButtonFlags & 16 != 0 {
-            self.b.click(10, p.x as f32, p.y as f32)
-        }
-        if f.usButtonFlags & 42 != 0 {
-            self.b.release()
-        }
-        if f.usButtonFlags & 1024 != 0 && self.o.scroll {
-            self.b.wheel(f.usButtonData as i16)
-        }
-        if self.timer > ACTIVE_TICK_MS && (m.lLastX != 0 || m.lLastY != 0 || f.usButtonFlags != 0) {
-            self.cadence(ACTIVE_TICK_MS)
+        for (flag, kind) in [(1, 1), (2, 2), (4, 3), (8, 4), (16, 5), (32, 6), (1024, 7)] {
+            if f.usButtonFlags & flag != 0 {
+                self.button(kind, p, f.usButtonData as i16);
+            }
         }
     }
     pub unsafe fn command(&mut self, id: u32) {
@@ -438,14 +592,26 @@ impl App {
                 }
             }
             60..=65 => self.o.volume = ((id - 60) * 20) as u8,
+            70 => self.o.fps = 0,
+            71..=79 => self.o.fps = [30, 60, 90, 120, 144, 165, 200, 240, 300][(id - 71) as usize],
+            80 => self.o.above_menus = !self.o.above_menus,
+            81 => self.o.companion = false,
+            82 => self.o.companion = true,
+            83 => self.o.coat = (self.o.coat + 1) % 5,
             100..=116 => {
                 if self.o.enabled {
                     self.b.force((id - 100) as usize);
-                    self.cadence(ACTIVE_TICK_MS)
+                    self.clock
+                        .schedule(Duration::from_millis(1), Instant::now())
                 }
             }
             _ => return,
         };
+        self.sound.watch(self.o.enabled && self.o.vol_react);
+        if self.o.enabled && (70..=79).contains(&id) {
+            self.clock
+                .schedule(Duration::from_millis(1), Instant::now());
+        }
         if !self.testing {
             self.o.save()
         }
@@ -480,6 +646,20 @@ impl App {
         for (i, s) in COATS.iter().enumerate() {
             row(coats, 10 + i as u32, s, i == self.o.coat)
         }
+        let fr = sub(m, "追随帧率");
+        row(
+            fr,
+            70,
+            &format!("自动（当前屏幕 {} Hz）", self.screen_hz),
+            self.o.fps == 0,
+        );
+        for (i, hz) in [30, 60, 90, 120, 144, 165, 200, 240, 300]
+            .iter()
+            .enumerate()
+        {
+            row(fr, 71 + i as u32, &format!("{hz} FPS"), self.o.fps == *hz);
+        }
+        row(m, 80, "菜单上方显示（点击仍穿透）", self.o.above_menus);
         let size = sub(m, "大小");
         for i in 0..=10 {
             row(
@@ -543,11 +723,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_TIMER => {
-            with(|a| {
-                if a.h == h {
-                    a.tick()
-                }
-            });
+            // Only high-resolution private kernel wait drives the overlay.
+            return 0;
+        }
+        mouse::EVENT => {
+            let kind = (wp as u32) & 0xffff;
+            let wheel = (wp >> 16) as i16;
+            let p = POINT {
+                x: (lp as u16 as i16) as i32,
+                y: ((lp as u32 >> 16) as u16 as i16) as i32,
+            };
+            with(|a| a.button(kind, p, wheel));
             return 0;
         }
         WM_INPUT => {
@@ -558,7 +744,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             return 0;
         }
         TRAY => {
-            if lp as u32 == WM_RBUTTONUP || lp as u32 == WM_LBUTTONUP {
+            if lp as u32 == WM_LBUTTONUP {
+                with(|a| a.panel.toggle());
+            } else if lp as u32 == WM_RBUTTONUP {
                 with(|a| a.menu());
             }
             return 0;
@@ -586,7 +774,9 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
             .unwrap_or_default()
     };
     let bench = arg("--bench-live");
-    if !bench.is_empty() && !["idle", "active", "pause", "smoke"].contains(&bench.as_str()) {
+    if !bench.is_empty()
+        && !["idle", "active", "pause", "smoke", "events", "sleep"].contains(&bench.as_str())
+    {
         return Err("无效测试模式".into());
     }
     let testing = !bench.is_empty();
@@ -594,7 +784,12 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         let mutex = CreateMutexW(
             null(),
             0,
-            wide("Local\\YeYuWhite.CatCursor.Windows.v1").as_ptr(),
+            wide(if args.iter().any(|a| a == "--qa-instance") {
+                "Local\\YeYuWhite.CatCursor.Windows.QA"
+            } else {
+                "Local\\YeYuWhite.CatCursor.Windows.v1"
+            })
+            .as_ptr(),
         );
         if mutex.is_null() {
             return Err("不能创建单实例锁".into());
@@ -636,7 +831,11 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
     if !testing && Shell_NotifyIconW(NIM_ADD, &notify) == 0 {
         return Err("无法创建托盘图标，程序已退出。".into());
     }
-    let p = pt();
+    let p = if matches!(bench.as_str(), "idle" | "events" | "sleep") {
+        POINT { x: 240, y: 240 }
+    } else {
+        pt()
+    };
     let mut o = if testing {
         Options::default()
     } else {
@@ -644,7 +843,13 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
     };
     if testing {
         o.sound = false;
-        o.enabled = bench != "pause"
+        o.coat = arg("--coat").parse::<usize>().unwrap_or(0).min(4);
+        o.enabled = bench != "pause";
+        o.fps = arg("--fps")
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v == 0 || (30..=300).contains(v))
+            .unwrap_or(0);
     }
     if o.hotkey && RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x50) == 0 {
         o.hotkey = false
@@ -655,7 +860,16 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         dwFlags: RIDEV_INPUTSINK,
         hwndTarget: h,
     };
-    let raw_ok = RegisterRawInputDevices(&ri, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
+    let hook = MouseHook::start(h);
+    let raw_ok = if hook.is_none() {
+        RegisterRawInputDevices(&ri, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0
+    } else {
+        false
+    };
+    let (monitor, screen_hz) = refresh_at(p);
+    let clock = Clock::new()?;
+    let timer_handle = clock.handle;
+    let input_ready = hook.is_some() || raw_ok;
     let mut a = App {
         h,
         dot,
@@ -666,15 +880,26 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         ds: Surface::new(24)?,
         dp: vec![0; 576],
         dprev: (0, 0, 255),
-        sound: Sound::new(),
+        sound: Audio::new(o.vol_react && o.enabled),
         oldclip: 0,
         last: Instant::now(),
-        vpoll: Instant::now(),
-        timer: 0,
+        clock,
+        monitor,
+        screen_hz,
+        refresh_poll: Instant::now(),
+        z_poll: Instant::now(),
+        last_fg: null_mut(),
+        right_at: None,
+        button_counts: [0; 7],
+        input_ready,
+        hook,
+        last_memory: Instant::now(),
         notify,
         icon,
         taskbar: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
         inspect: Inspector::new(),
+        panel: Panel::new(),
+        sandbox_hidden: false,
         bench,
         start: Instant::now(),
         secs: arg("--seconds")
@@ -686,24 +911,61 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         ok_frames: 0,
         cpu0: cpu(),
         stats: vec![],
+        perf: crate::perf::Perf::default(),
         raw_ok,
         testing,
+        qa_instance: args.iter().any(|a| a == "--qa-instance"),
     };
+    if a.bench == "sleep" {
+        a.b.force(6);
+        a.b.idle = 10.;
+    }
+    if a.testing {
+        a.perf.start(a.start);
+    }
     a.show();
     if a.bench == "pause" {
-        a.cadence(1000)
+        a.clock.schedule(Duration::from_millis(500), Instant::now())
     }
     if args.iter().any(|a| a == "--inspector") {
         a.inspect.open()
     }
     APP.with(|s| *s.borrow_mut() = Some(a));
+    if args.iter().any(|a| a == "--settings") {
+        with(|a| a.panel.toggle());
+    }
     let mut msg: MSG = zeroed();
-    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    'run: loop {
+        let result = MsgWaitForMultipleObjectsEx(
+            1,
+            &timer_handle,
+            u32::MAX,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
+        if result == WAIT_FAILED {
+            break;
+        }
+        for _ in 0..128 {
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                break 'run;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if result == WAIT_OBJECT_0 || WaitForSingleObject(timer_handle, 0) == WAIT_OBJECT_0 {
+            with(|a| {
+                if a.clock.is_active() {
+                    a.tick()
+                }
+            });
+        }
     }
     let a = APP.with(|s| s.borrow_mut().take()).unwrap();
-    KillTimer(h, 1);
+    // The Clock RAII owner cancels its own private kernel timer.
     if a.o.hotkey {
         UnregisterHotKey(h, 1);
     }
@@ -716,8 +978,13 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         dwFlags: RIDEV_REMOVE,
         hwndTarget: null_mut(),
     };
-    RegisterRawInputDevices(&rm, 1, size_of::<RAWINPUTDEVICE>() as u32);
+    if a.raw_ok {
+        RegisterRawInputDevices(&rm, 1, size_of::<RAWINPUTDEVICE>() as u32);
+    }
     DestroyIcon(a.icon);
+    if !a.panel.h.is_null() {
+        DestroyWindow(a.panel.h);
+    }
     if !a.inspect.h.is_null() {
         DestroyWindow(a.inspect.h);
     }

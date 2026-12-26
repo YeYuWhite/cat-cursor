@@ -16,7 +16,7 @@ def main():
         report=a.out/f'{i}-{mode}.json'; t0=host_cpu()
         subprocess.run([str(a.exe.resolve()),'--bench-live',mode,'--seconds',str(a.seconds),'--report',str(report.resolve())],timeout=a.seconds+15,check=True)
         row=json.loads(report.read_text());row['host_total_cpu_pct']=load_pct(t0,host_cpu());rows.append(row);print(row,flush=True)
-        assert row['raw_mouse_registered'] and row['transparent_style']
+        assert row.get('input_ready',row['raw_mouse_registered']) and row['transparent_style']
         if mode!='pause':assert row['opaque_pixel_click_through'] and row['present_ok']==row['frames'] and row['frames']>0
     (a.out/'all.json').write_text(json.dumps(rows,indent=2))
 if __name__=='__main__':main()
