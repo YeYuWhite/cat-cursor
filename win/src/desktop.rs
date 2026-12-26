@@ -14,6 +14,18 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
+fn companion_area(m: HMONITOR) -> Option<[f32; 4]> {
+    unsafe {
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if !m.is_null() && GetMonitorInfoW(m, &mut info) != 0 {
+            let a = info.rcWork;
+            Some([a.left as f32, a.top as f32, a.right as f32, a.bottom as f32])
+        } else {
+            None
+        }
+    }
+}
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -526,6 +538,14 @@ impl App {
                 if time > 0.3 && self.frames < 80 && self.b.clip != 15 {
                     self.b.volume(0.75, false);
                 }
+            } else if crate::dock_qa::is_case(&self.bench) {
+                if let Some(a) = companion_area(self.monitor) {
+                    let q = crate::dock_qa::point(&self.bench, time, a, 1.);
+                    p = POINT {
+                        x: q.0.round() as i32,
+                        y: q.1.round() as i32,
+                    };
+                }
             } else if self.bench == "active" {
                 p = POINT {
                     x: 300 + (120. * (time * 3.).cos()) as i32,
@@ -554,6 +574,7 @@ impl App {
             let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
             if monitor != self.monitor || now - self.refresh_poll > Duration::from_secs(2) {
                 (self.monitor, self.screen_hz) = refresh_at(p);
+                self.b.set_companion_area(companion_area(self.monitor));
                 self.refresh_poll = now;
             }
             // Recover from a missed up message without inventing extra clicks.
@@ -771,6 +792,13 @@ impl App {
         r.pop();
         r.push_str(&self.perf.summary());
         r.push_str(&format!(",\"qa_actions\":{:?}", self.qa_actions));
+        if crate::dock_qa::is_case(&self.bench) {
+            if let Some(d) = self.b.companion_target() {
+                let b = self.b.companion_body(self.o.size);
+                let error = (b.0 - d.body.0).hypot(b.1 - d.body.1);
+                r.push_str(&format!(",\"dock_slot\":\"{}\",\"dock_error\":{:.3},\"dock_overflow\":{:.3},\"dock_idle\":{:.3}",crate::dock::NAMES[d.slot],error,d.overflow,self.b.idle));
+            }
+        }
         r.push_str(&format!(",\"target_hz\":{},\"monitor_hz\":{},\"high_res_timer\":{},\"hook_ready\":{},\"input_ready\":{},\"button_counts\":{:?}",self.active_hz(),self.screen_hz,self.clock.high_res,self.hook.is_some(),self.input_ready,self.button_counts));
         r.push_str(&format!(
             ",\"opaque_pixel_click_through\":{},\"ending_action\":{}{}",
@@ -1071,6 +1099,7 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
             "volume-path",
         ]
         .contains(&bench.as_str())
+        && !crate::dock_qa::is_case(&bench)
     {
         return Err("无效测试模式".into());
     }
@@ -1126,7 +1155,21 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
     if !testing && Shell_NotifyIconW(NIM_ADD, &notify) == 0 {
         return Err("无法创建托盘图标，程序已退出。".into());
     }
-    let p = if matches!(bench.as_str(), "idle" | "events" | "sleep") {
+    let test_area = if crate::dock_qa::is_case(&bench) {
+        companion_area(MonitorFromPoint(
+            POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        ))
+    } else {
+        None
+    };
+    let p = if let Some(a) = test_area {
+        let p = crate::dock_qa::point(&bench, 0., a, 1.);
+        POINT {
+            x: p.0.round() as i32,
+            y: p.1.round() as i32,
+        }
+    } else if matches!(bench.as_str(), "idle" | "events" | "sleep") {
         POINT { x: 240, y: 240 }
     } else {
         pt()
@@ -1144,6 +1187,11 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
             .min(COAT_COUNT - 1);
         o.soft = arg("--style") != "classic";
         o.enabled = bench != "pause";
+        if crate::dock_qa::is_case(&bench) {
+            o.companion = true;
+            o.nap = false;
+            o.shake = false;
+        }
         o.fps = arg("--fps")
             .parse::<u32>()
             .ok()
@@ -1223,6 +1271,7 @@ pub unsafe fn run(args: &[String]) -> Result<(), String> {
         qa_panel_hover: args.iter().any(|a| a == "--qa-instance")
             && args.iter().any(|a| a == "--qa-panel-hover"),
     };
+    a.b.set_companion_area(companion_area(monitor));
     if a.bench == "sleep" {
         a.b.force(6);
         a.b.idle = 10.;

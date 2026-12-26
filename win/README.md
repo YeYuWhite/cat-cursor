@@ -1,10 +1,10 @@
 # Cat Cursor · Windows Rust 版
 
-[**下载 Windows x64 便携 ZIP**](https://github.com/YeYuWhite/cat-cursor/releases/download/win-v0.3.0/CatCursor-Windows-x64-v0.3.0.zip) · [发行页与 SHA-256](https://github.com/YeYuWhite/cat-cursor/releases/tag/win-v0.3.0)
+[**下载 Windows x64 便携 ZIP**](https://github.com/YeYuWhite/cat-cursor/releases/download/win-v0.3.1/CatCursor-Windows-x64-v0.3.1.zip) · [发行页与 SHA-256](https://github.com/YeYuWhite/cat-cursor/releases/tag/win-v0.3.1)
 
 这是 [wxwxOk/cat-cursor](https://github.com/wxwxOk/cat-cursor) 的非官方 Windows 移植。使用 Rust 和 Win32 实时计算 3D 骨骼、IK、轮廓、动画和音效，不使用 Electron、后台网络服务或图片帧替代动画。
 
-![Windows 实际设置与动画机构检视器](media/windows-app-ui-v030.png)
+![v0.3.0 实际设置与动画机构检视器，v0.3.1 布局保持一致](media/windows-app-ui-v030.png)
 
 ## 开始使用
 
@@ -34,6 +34,18 @@
 原版动作判断使用约 0.62 秒的轨迹窗口，并区分轻揉、中幅逗猫、快速甩动。实际位移受鼠标加速度和系统缩放影响。Windows 版按 DPI 归一处理，在 60/165/300fps 的受控轨迹测试中验证同一逻辑。
 
 ![猫的喵声、呼噜、转晕动画（本程序实际渲染，无音频）](media/windows-actions-v030.gif)
+
+## v0.3.1：圆脸与自然伙伴停靠
+
+- 重构头部和耳廓真实曲面而不只做抗锯齿，三种造型 A/B/C 选择比例适中的 **B 圆脸弯耳**，两种外观模式均更新。修复距离场过早截断导致的耳脸硬折线。保持 8 种毛色及原 17 段动画，坐姿与起身平滑过渡。
+- 伙伴模式不再固定右侧：依猫的当前位置、最近指针轨迹、屏幕边界在八方向择座。右侧略优但不会无故绕过去；静止不会频繁换边，再次移动会重新评估。靠屏幕角落时选内侧、确保猫在画面内。
+- [经典轮廓局部原版/三种候选对照](media/windows-head-classic-v031.png) · [全身对照](media/windows-head-full-v031.png) · [四角实际渲染](media/windows-companion-corners-v031.png)
+
+![新版柔和轮廓三候选，B为正式采用](media/windows-head-comparison-v031.png)
+
+![实际连续伙伴轨迹](media/windows-companion-v031.gif)
+
+[新版完整审查](AUDIT-v031.md) · [实机性能](PERFORMANCE-v031.md)
 
 ## v0.3.0 修正
 

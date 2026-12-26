@@ -1,4 +1,5 @@
 use crate::{
+    dock::{Dock, Target, WorkArea},
     gesture::{Gesture, Motion},
     rig::*,
 };
@@ -172,6 +173,7 @@ pub struct Brain {
     px: f32,
     py: f32,
     anchor: (f32, f32),
+    dock: Dock,
     motion: Motion,
     feet: crate::feet::Planner,
     pub dpi_scale: f32,
@@ -216,6 +218,7 @@ impl Brain {
             px: x,
             py: y,
             anchor: (x, y),
+            dock: Dock::default(),
             motion: Motion::default(),
             feet: crate::feet::Planner::default(),
             dpi_scale: 1.,
@@ -336,7 +339,21 @@ impl Brain {
         self.py = y;
         self.anchor = (x, y);
         self.motion.reset();
+        self.dock.reset();
         self.idle = 0.;
+    }
+    pub fn set_companion_area(&mut self, bounds: Option<[f32; 4]>) {
+        self.dock.area = bounds.and_then(WorkArea::from_bounds);
+    }
+    pub fn companion_target(&self) -> Option<Target> {
+        self.dock.last
+    }
+    pub fn companion_body(&self, size: f32) -> (f32, f32) {
+        Dock::body_origin(
+            (self.x, self.y),
+            self.yaw,
+            (46. / 60.) * size * self.dpi_scale.max(0.75),
+        )
     }
     pub fn is_pressing(&self) -> bool {
         self.press.is_some()
@@ -443,10 +460,35 @@ impl Brain {
             }
             _ => (),
         }
-        let (tx, ty) = (
-            x + if o.companion { 28. * unit } else { 0. },
-            y + if o.companion { 22. * unit } else { 0. },
-        );
+        let dock = if o.companion {
+            Some(self.dock.update(
+                dt,
+                (x, y),
+                (dx, dy),
+                (self.x, self.y),
+                self.yaw,
+                o.size,
+                unit,
+                self.idle > 0.6 && raw_speed < 12.,
+                self.press.is_some() || self.drag || self.fascinated || self.lock > 0.,
+            ))
+        } else {
+            if self.dock.slot.is_some() {
+                self.dock.reset();
+            }
+            None
+        };
+        let (mut tx, mut ty) = dock.map(|d| d.hotspot).unwrap_or((x, y));
+        // A settled cat ignores subpixel movements, rather than sliding in its sit pose.
+        if o.companion
+            && self.clip == 3
+            && self.idle > 0.65
+            && (tx - self.x).hypot(ty - self.y) < 2.1 * unit
+            && self.lock == 0.
+        {
+            tx = self.x;
+            ty = self.y;
+        }
         let (cx, cy) = (tx - self.x, ty - self.y);
         let far = cx.hypot(cy);
         let dist = far / unit;
@@ -508,8 +550,10 @@ impl Brain {
             self.meow_yaw
         } else if self.lock > 0. && matches!(self.clip, 12 | 13 | 7) {
             self.yaw
-        } else if dist > 2. && self.idle < 0.7 {
+        } else if dist > 2. && (self.idle < 0.7 || o.companion && dist > 8.) {
             cx.atan2(cy)
+        } else if let Some(d) = dock {
+            d.yaw
         } else {
             REST
         };
@@ -569,11 +613,12 @@ impl Brain {
         } else if self.roll > 0. {
             self.change(16)
         } else if self.lock == 0. && !self.fascinated {
-            let c = if o.nap && self.idle >= 5.1 {
+            let settled = !o.companion || dist < 7. && self.chase_speed / unit < 32.;
+            let c = if o.nap && self.idle >= 5.1 && settled {
                 6
-            } else if o.nap && self.idle >= 3.6 {
+            } else if o.nap && self.idle >= 3.6 && settled {
                 5
-            } else if self.idle >= 1. {
+            } else if self.idle >= 1. && settled {
                 3
             } else if self.running && (dist > 3. || self.speed > 24.) {
                 2

@@ -190,6 +190,7 @@ impl Inspector {
             } else {
                 (self.mx, self.my)
             };
+            self.brain.set_companion_area(Some([96., 105., 709., 601.]));
             self.brain
                 .update(dt, x.clamp(105., 680.), y.clamp(110., 570.), o);
             if let Some(c) = self.brain.audio.take() {

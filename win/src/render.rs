@@ -1,6 +1,87 @@
 //! Software rasterizer. Projects a continuously articulated rig; no sprite atlas, no GPU context.
 use crate::rig::*;
 use std::f32::consts::TAU;
+/// Design-only geometry candidates. Native rendering uses the selected Rounded profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeadProfile {
+    Legacy,
+    Compact,
+    Rounded,
+    Mini,
+}
+impl HeadProfile {
+    pub fn from_index(n: usize) -> Self {
+        match n {
+            0 => Self::Legacy,
+            1 => Self::Compact,
+            3 => Self::Mini,
+            _ => Self::Rounded,
+        }
+    }
+}
+/// Re-express a point in the animated (possibly squashed) head frame, rather than
+/// losing ear gestures or changing its angle when correcting design proportions.
+fn local_point(r: &Rig, v: V) -> V {
+    let v = v - r.head;
+    let [x, y, z] = r.ax;
+    let det = x.dot(y.cross(z));
+    if det.abs() < 0.00001 {
+        return V::default();
+    }
+    V(
+        v.dot(y.cross(z)) / det,
+        v.dot(z.cross(x)) / det,
+        v.dot(x.cross(y)) / det,
+    )
+}
+fn shape_head(r: &mut Rig, profile: HeadProfile) {
+    if profile == HeadProfile::Legacy {
+        return;
+    }
+    // A compact round ellipsoid replaces the wider old facial silhouette;
+    // sit/upright blend uses spine inclination, not the action ID, so transitions
+    // and all interpolated poses share exactly the same geometry path.
+    let upright = smooth(0.25, 0.91, r.up);
+    let strength = 0.65 + 0.35 * upright;
+    let (rx, ry, rz, root_x, root_y, ear_height, ear_splay, drop, base_w) = match profile {
+        HeadProfile::Compact => (0.92, 1.00, 0.95, 13.4, 11.8, 0.84, 0.83, 0.40, 8.0),
+        HeadProfile::Rounded => (0.87, 0.98, 0.89, 12.4, 11.4, 0.77, 0.77, 0.85, 7.2),
+        HeadProfile::Mini => (0.81, 0.92, 0.84, 11.8, 11.2, 0.74, 0.73, 1.15, 6.8),
+        _ => unreachable!(),
+    };
+    let tips = [local_point(r, r.ears[0][1]), local_point(r, r.ears[1][1])];
+    let [a, b, c] = r.ax;
+    let x = a.norm();
+    let y = (b - x * b.dot(x)).norm();
+    let z = x.cross(y).norm();
+    let mean = ((a.len() + b.len() + c.len()) / 3.).max(0.10);
+    // Keep head turns and squash-expression, but damp exaggerated skew on the
+    // seated face. Orthogonal axes ensure the primary face remains an ellipse.
+    let neutral = 0.58 * upright;
+    let shrink = |v: f32| 1. + (v - 1.) * strength;
+    r.ax = [
+        a.mix(x * mean, neutral) * shrink(rx),
+        b.mix(y * mean, neutral) * shrink(ry),
+        c.mix(z * mean, neutral) * shrink(rz),
+    ];
+    r.head = r.head - y * (drop * strength);
+    for i in 0..2 {
+        let side = if i == 0 { 1. } else { -1. };
+        let tip = tips[i];
+        let tx = side * root_x + (tip.0 - side * root_x) * ear_splay;
+        let ty = root_y + (tip.1 - root_y) * ear_height;
+        let tz = -0.7 + (tip.2 + 0.7) * 0.88;
+        // The entire ear base is intentionally inset from the ellipse cheek.
+        // Old bases reached local ±26.7 at y=11; now their widest section stays
+        // inside the face and the outer tangent emerges near the crown.
+        r.ears[i] = [
+            r.hp(side * (root_x - base_w), root_y, -0.7),
+            r.hp(tx, ty, tz),
+            r.hp(side * (root_x + base_w), root_y, -0.7),
+        ];
+    }
+}
+
 pub struct Canvas {
     pub n: usize,
     pub px: Vec<u32>,
@@ -15,6 +96,8 @@ pub struct Canvas {
     limb_dist: Vec<f32>,
     tail_dist: Vec<f32>,
     soft: bool,
+    profile: HeadProfile,
+    field_cap: f32,
     s: f32,
     cx: f32,
     cy: f32,
@@ -72,6 +155,8 @@ impl Canvas {
             limb_dist: vec![999.; n * n],
             tail_dist: vec![999.; n * n],
             soft: true,
+            profile: HeadProfile::Rounded,
+            field_cap: 999.,
             s: 1.,
             cx: 0.,
             cy: 0.,
@@ -111,14 +196,29 @@ impl Canvas {
         let zd = (zz - xz * bx - yz * by).max(0.).sqrt();
         let rx = xx.sqrt();
         let ry = yy.sqrt();
-        let pad = 4. * self.s + 1.;
-        let (x0, y0, x1, y1) = self.rect(
-            c.0 - rx - pad,
-            c.1 - ry - pad,
-            c.0 + rx + pad,
-            c.1 + ry + pad,
-        );
         let rr = rx.min(ry).max(0.25);
+        // For d=(sqrt(q)-1)*rr, the finite field cap is at q=(1+cap/rr)^2.
+        // Its projected extents differ along x/y, particularly for tilted ears.
+        // Writing all field samples to this iso-level (and initializing to cap)
+        // removes box-boundary discontinuities through the smooth union.
+        let legacy = self.profile == HeadProfile::Legacy;
+        let (pad_x, pad_y, q_cap) = if legacy {
+            let pad = 4. * self.s + 1.;
+            (pad, pad, f32::INFINITY)
+        } else {
+            let factor = self.field_cap / rr;
+            (
+                rx * factor + 0.85,
+                ry * factor + 0.85,
+                (1. + factor).powi(2),
+            )
+        };
+        let (x0, y0, x1, y1) = self.rect(
+            c.0 - rx - pad_x,
+            c.1 - ry - pad_y,
+            c.0 + rx + pad_x,
+            c.1 + ry + pad_y,
+        );
         let group = match id {
             0 => &mut self.body_dist,
             1..=4 => &mut self.limb_dist,
@@ -131,6 +231,9 @@ impl Canvas {
             for i in x0..x1 {
                 let u = i as f32 + 0.5 - c.0;
                 let q = (u * u * m + 2. * u * v * k + v * v * l).max(0.);
+                if q >= q_cap {
+                    continue;
+                }
                 let d = (q.sqrt() - 1.) * rr;
                 let n = j * self.n + i;
                 group[n] = group[n].min(d);
@@ -542,19 +645,39 @@ impl Canvas {
         scale: f32,
         soft: bool,
     ) {
+        self.draw_head_profile(p, yaw, coat, bones, scale, soft, HeadProfile::Rounded)
+    }
+    pub fn draw_head_profile(
+        &mut self,
+        p: &Pose,
+        yaw: f32,
+        coat: usize,
+        bones: bool,
+        scale: f32,
+        soft: bool,
+        profile: HeadProfile,
+    ) {
         self.soft = soft;
+        self.profile = profile;
+        // The cap lies beyond the combined maximum smooth-min offset
+        // and the thick white outline, so untouched pixels stay transparent.
+        self.field_cap = if profile == HeadProfile::Legacy {
+            999.
+        } else {
+            scale * if soft { 8.4 } else { 6.1 } + 1.25
+        };
         let coat = coat.min(COAT_COUNT - 1);
         let n = self.n;
         self.px.fill(0);
-        self.d.fill(999.);
+        self.d.fill(self.field_cap);
         self.z.fill(-1000.);
         self.part.fill(255);
         self.near_part.fill(255);
-        self.head_dist.fill(999.);
-        self.ear_dist.fill(999.);
-        self.body_dist.fill(999.);
-        self.limb_dist.fill(999.);
-        self.tail_dist.fill(999.);
+        self.head_dist.fill(self.field_cap);
+        self.ear_dist.fill(self.field_cap);
+        self.body_dist.fill(self.field_cap);
+        self.limb_dist.fill(self.field_cap);
+        self.tail_dist.fill(self.field_cap);
         self.s = scale;
         self.cx = n as f32 * 0.5;
         self.cy = n as f32 * 0.5 + 33.6 * scale;
@@ -580,6 +703,7 @@ impl Canvas {
             r.ax[1] = r.ax[1] * sy;
             r.ax[2] = r.ax[2] * sz;
         }
+        shape_head(&mut r, profile);
         let slim = if self.soft { 0.89 } else { 1. };
 
         let pal = PALETTES[coat];
@@ -640,19 +764,54 @@ impl Canvas {
         }
         self.blob(r.head, [r.ax[0] * 26., r.ax[1] * 20., r.ax[2] * 21.5], 6);
         for (i, e) in r.ears.iter().enumerate() {
-            for j in 0..=17 {
-                let t = j as f32 / 17.;
-                let v = e[0].mix(e[2], 0.5).mix(e[1], t);
-                let w = (1. - t).powf(0.76);
+            let root = e[0].mix(e[2], 0.5);
+            if profile == HeadProfile::Legacy {
+                for j in 0..=17 {
+                    let t = j as f32 / 17.;
+                    let v = root.mix(e[1], t);
+                    let w = (1. - t).powf(0.76);
+                    self.blob(
+                        v,
+                        [
+                            r.ax[0] * (11.2 * w + 0.6),
+                            r.ax[1] * (5.7 * w + 0.6),
+                            r.ax[2] * (8.7 * w + 0.6),
+                        ],
+                        7 + i as u8,
+                    );
+                }
+                continue;
+            }
+            // Curved swept ear: continuous centreline and elliptical cross-sections
+            // perpendicular to its tangent. A rounded terminal cap leaves pointed,
+            // recognizably feline ears without hard planar cheek or crown corners.
+            let (base_w, base_h, base_d, tip_r, bend) = match profile {
+                HeadProfile::Compact => (8.0, 4.8, 6.8, 1.0, 0.85),
+                HeadProfile::Rounded => (7.1, 4.6, 6.0, 1.15, 1.4),
+                HeadProfile::Mini => (6.6, 4.3, 5.8, 1.20, 1.65),
+                _ => unreachable!(),
+            };
+            let delta = e[1] - root;
+            let side = if i == 0 { 1. } else { -1. };
+            let ctrl = root + delta * 0.47 - r.ax[0] * (side * bend);
+            let lens = r.ax.map(|v| v.len());
+            for j in 0..=16 {
+                let t = j as f32 / 16.;
+                let v = V::quad(root, ctrl, e[1], t);
+                let tangent = (ctrl - root).mix(e[1] - ctrl, t).norm();
+                let lateral = tangent.cross(r.ax[2]).norm();
+                let normal = lateral.cross(tangent).norm();
+                let w = 0.82 * (1. - t).powf(0.92) + 0.18 * (1. - t * t).max(0.).sqrt();
+                let round_tip = tip_r * (0.6 + 0.4 * t);
                 self.blob(
                     v,
                     [
-                        r.ax[0] * (11.2 * w + 0.6),
-                        r.ax[1] * (5.7 * w + 0.6),
-                        r.ax[2] * (8.7 * w + 0.6),
+                        lateral * (base_w * w + round_tip) * lens[0],
+                        tangent * (base_h * w + round_tip) * lens[1],
+                        normal * (base_d * w + round_tip) * lens[2],
                     ],
                     7 + i as u8,
-                )
+                );
             }
         }
         let out = if self.soft { 2.8 * scale } else { 3.1 * scale };
@@ -672,7 +831,14 @@ impl Canvas {
         let material = MaterialFrame::new(&r);
         let mut edge_row = usize::MAX;
         for i in 0..n * n {
-            if self.d[i] > out + 3.5 * scale + 1. {
+            let reach = if profile == HeadProfile::Legacy {
+                3.5
+            } else if self.soft {
+                4.4
+            } else {
+                1.5
+            };
+            if self.d[i] > out + reach * scale + 1. {
                 continue;
             }
             let h = self.head_dist[i];
@@ -1313,6 +1479,77 @@ impl Canvas {
             let w = over(v, 0xff607785);
             f.write_all(&[(w >> 16) as u8, (w >> 8) as u8, w as u8])
                 .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn ellipse_field_has_no_rectangular_cutoff() {
+        let n = 176usize;
+        let mut c = Canvas::new(n);
+        c.s = 1.5;
+        c.cx = 88.;
+        c.cy = 88.;
+        c.profile = HeadProfile::Rounded;
+        c.field_cap = 13.85;
+        c.d.fill(c.field_cap);
+        c.head_dist.fill(c.field_cap);
+        c.part.fill(255);
+        let center = V(0., 0., 0.);
+        let axes = [
+            V(25., 0., 0.).roll(0.65),
+            V(0., 7.5, 0.).roll(0.65),
+            V(0., 0., 5.),
+        ];
+        c.blob(center, axes, 6);
+        let a = axes.map(|v| project(v) * c.s);
+        let xx = a.iter().map(|v| v.0 * v.0).sum::<f32>();
+        let xy = a.iter().map(|v| v.0 * v.1).sum::<f32>();
+        let yy = a.iter().map(|v| v.1 * v.1).sum::<f32>();
+        let det = xx * yy - xy * xy;
+        let (m, k, l) = (yy / det, -xy / det, xx / det);
+        let rr = xx.sqrt().min(yy.sqrt()).max(0.25);
+        for j in 0..n {
+            for i in 0..n {
+                let u = i as f32 + 0.5 - c.cx;
+                let v = j as f32 + 0.5 - c.cy;
+                let d = ((u * u * m + 2. * u * v * k + v * v * l).max(0.).sqrt() - 1.) * rr;
+                assert!(
+                    (c.head_dist[j * n + i] - d.min(c.field_cap)).abs() < 0.0002,
+                    "field clipped {i},{j}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn round_head_is_continuous_across_all_pose_curves() {
+        for clip in 0..17 {
+            for yaw in [0., REST, -std::f32::consts::FRAC_PI_2, 2.4] {
+                for j in 0..65 {
+                    let p = pose(clip, j as f32 / 64., yaw);
+                    let mut a = Rig::solve(&p, yaw);
+                    let old = a.ax[0].len();
+                    shape_head(&mut a, HeadProfile::Rounded);
+                    assert!(a.ax.iter().all(|v| v.len().is_finite()));
+                    assert!(a.ears.iter().flatten().all(|v| v.len().is_finite()));
+                    assert!(a.ax[0].len() / old < 1.17);
+                    if j < 64 {
+                        let p2 = blend(&p, &pose(clip, (j + 1) as f32 / 64., yaw), 0.01);
+                        let mut b = Rig::solve(&p2, yaw);
+                        shape_head(&mut b, HeadProfile::Rounded);
+                        assert!((a.head - b.head).len() < 2., "abrupt head shift {clip}/{j}");
+                        assert!(
+                            a.ax.iter()
+                                .zip(b.ax.iter())
+                                .all(|(v, w)| (*v - *w).len() < 0.09),
+                            "axis jump {clip}/{j}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
